@@ -86,7 +86,12 @@ export function findBinaryOnPath(name, env = process.env, platform = process.pla
             .split(";")
             .map((extension) => extension.trim())
             .filter(Boolean)
-            .map((extension) => `${name}${extension}`),
+            // Real Windows is case-insensitive, so `agy.EXE` matches `agy.exe`; try the lowercase
+            // spelling too so the same lookup behaves on a case-sensitive filesystem.
+            .flatMap((extension) => {
+              const lower = extension.toLowerCase();
+              return lower === extension ? [`${name}${extension}`] : [`${name}${extension}`, `${name}${lower}`];
+            }),
           name
         ]
       : [name];
