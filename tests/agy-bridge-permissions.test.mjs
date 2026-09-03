@@ -201,6 +201,8 @@ test("every run scopes agy to the workspace with --add-dir", () => {
   const argv = lastFakeAgyArgv(fakeAgyLog);
   const addDirIndex = argv.indexOf("--add-dir");
   assert.notEqual(addDirIndex, -1, argv.join(" "));
-  assert.equal(fs.realpathSync(argv[addDirIndex + 1]), fs.realpathSync(repo));
+  // realpathSync.native expands Windows 8.3 short names (GitHub runners use RUNNER~1 in TMP);
+  // plain realpathSync does not, and git reports the long form.
+  assert.equal(fs.realpathSync.native(argv[addDirIndex + 1]), fs.realpathSync.native(repo));
   assert.ok(path.isAbsolute(argv[addDirIndex + 1]), "--add-dir must be absolute");
 });
