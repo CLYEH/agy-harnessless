@@ -1,0 +1,724 @@
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+import { FAKE_REVIEW_SUMMARY, MISSING_CONVERSATION_ID, buildEnv, installFakeAgy } from "./fake-agy-fixture.mjs";
+import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
+import {
+  generateJobId,
+  listJobs,
+  resolveStateDir,
+  upsertJob,
+  writeJobFile
+} from "../plugins/agy/scripts/lib/state.mjs";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const PLUGIN_ROOT = path.join(ROOT, "plugins", "agy");
+const SCRIPT = path.join(PLUGIN_ROOT, "scripts", "agy-bridge.mjs");
+
+function pluginDataEnv(pluginDataDir, binDir, extra = {}) {
+  return buildEnv(binDir, {
+    CLAUDE_PLUGIN_DATA: pluginDataDir,
+    ...extra
+  });
+}
+
+function withPluginData(pluginDataDir, fn) {
+  const previous = process.env.CLAUDE_PLUGIN_DATA;
+  process.env.CLAUDE_PLUGIN_DATA = pluginDataDir;
+  try {
+    return fn();
+  } finally {
+    if (previous == null) {
+      delete process.env.CLAUDE_PLUGIN_DATA;
+    } else {
+      process.env.CLAUDE_PLUGIN_DATA = previous;
+    }
+  }
+}
+
+test("check reports ready when fake agy is installed and authenticated", () => {
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  installFakeAgy(binDir);
+
+  const result = run("node", [SCRIPT, "check", "--json"], {
+    cwd: ROOT,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.ready, true);
+  assert.equal(payload.agy.available, true);
+  assert.equal(payload.auth.loggedIn, true);
+  assert.equal(payload.sessionRuntime.mode, "plugin-owned");
+  assert.equal(payload.reviewGateEnabled, undefined);
+  // Why: if this ever reports the developer's real agy, every other test in this suite is
+  // making real model calls without anyone noticing.
+  assert.match(payload.agy.detail, /1\.1\.24-fake/);
+});
+
+test("check reports not ready when models probe fails", () => {
+  // Why: an unauthenticated agy still answers --version. Only the models probe distinguishes
+  // "installed" from "usable", and check must send the user to login instead of to a run.
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  installFakeAgy(binDir, "not-logged-in");
+
+  const result = run("node", [SCRIPT, "check", "--json"], {
+    cwd: ROOT,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.ready, false);
+  assert.equal(payload.auth.loggedIn, false);
+  assert.ok(payload.nextSteps.length > 0);
+  assert.match(payload.nextSteps.join("\n"), /agy models/);
+});
+
+test("check ignores legacy review-gate flags as unknown options", () => {
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  installFakeAgy(binDir);
+
+  const result = run("node", [SCRIPT, "check", "--enable-review-gate", "--json"], {
+    cwd: ROOT,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.ready, true);
+  assert.equal(payload.reviewGateEnabled, undefined);
+  assert.match(result.stderr, /ignoring unknown option/);
+});
+
+test("review renders a no-findings style result from fake agy", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  installFakeAgy(binDir);
+  initGitRepo(repo);
+  fs.mkdirSync(path.join(repo, "src"));
+  fs.writeFileSync(path.join(repo, "src", "app.js"), "export const value = 1;\n");
+  run("git", ["add", "src/app.js"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  fs.writeFileSync(path.join(repo, "src", "app.js"), "export const value = 2;\n");
+
+  const result = run("node", [SCRIPT, "review"], {
+    cwd: repo,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Reviewed uncommitted changes|No material issues found/i);
+  assert.match(result.stdout, /Antigravity Review|Target:/);
+});
+
+test("critique returns structured findings payload path", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  installFakeAgy(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  fs.writeFileSync(path.join(repo, "README.md"), "hello world\n");
+
+  const result = run("node", [SCRIPT, "critique", "--json", "focus on docs"], {
+    cwd: repo,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.review, "Critique");
+  assert.equal(payload.result?.verdict, "approve");
+  assert.ok(Array.isArray(payload.result?.findings));
+  // Why: `response` and `structured_output` disagree in the fixture exactly as they can in
+  // reality (response carries unvalidated extra keys). The schema-pruned structured_output is
+  // the only one agy validated, so it has to win.
+  assert.equal(payload.result?.summary, FAKE_REVIEW_SUMMARY);
+});
+
+function setupReviewableRepo() {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  const fakeAgyLog = path.join(pluginDataDir, "fake-agy.log");
+  installFakeAgy(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "src.js"), "export const value = 1;\n");
+  run("git", ["add", "src.js"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  fs.writeFileSync(path.join(repo, "src.js"), "export const value = 2;\n");
+  return { repo, binDir, pluginDataDir, fakeAgyLog };
+}
+
+function lastFakeAgyArgv(logPath) {
+  const lines = fs
+    .readFileSync(logPath, "utf8")
+    .trim()
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+  const printRun = [...lines].reverse().find((entry) => entry.argv?.includes("-p"));
+  assert.ok(printRun, "expected a headless agy -p invocation");
+  return printRun.argv;
+}
+
+test("review forwards --model and --effort to agy", () => {
+  const { repo, binDir, pluginDataDir, fakeAgyLog } = setupReviewableRepo();
+
+  const result = run(
+    "node",
+    [SCRIPT, "review", "--model", "gemini-3.6-flash-high", "--effort", "high"],
+    {
+      cwd: repo,
+      env: pluginDataEnv(pluginDataDir, binDir, { FAKE_AGY_LOG: fakeAgyLog })
+    }
+  );
+
+  assert.equal(result.status, 0, result.stderr);
+  const argv = lastFakeAgyArgv(fakeAgyLog);
+  assert.ok(argv.includes("--model"));
+  assert.equal(argv[argv.indexOf("--model") + 1], "gemini-3.6-flash-high");
+  assert.ok(argv.includes("--effort"));
+  assert.equal(argv[argv.indexOf("--effort") + 1], "high");
+});
+
+test("critique forwards --model and --effort to agy", () => {
+  const { repo, binDir, pluginDataDir, fakeAgyLog } = setupReviewableRepo();
+
+  const result = run(
+    "node",
+    [SCRIPT, "critique", "--model", "gemini-3.6-flash-high", "--effort", "medium", "focus on race conditions"],
+    {
+      cwd: repo,
+      env: pluginDataEnv(pluginDataDir, binDir, { FAKE_AGY_LOG: fakeAgyLog })
+    }
+  );
+
+  assert.equal(result.status, 0, result.stderr);
+  const argv = lastFakeAgyArgv(fakeAgyLog);
+  assert.ok(argv.includes("--model"));
+  assert.equal(argv[argv.indexOf("--model") + 1], "gemini-3.6-flash-high");
+  assert.ok(argv.includes("--effort"));
+  assert.equal(argv[argv.indexOf("--effort") + 1], "medium");
+});
+
+test("review rejects unsupported --effort values", () => {
+  // Why: agy exits 2 on an invalid flag value with no envelope, so the bridge has to reject the
+  // value up front instead of turning a typo into an unexplained failed run.
+  const { repo, binDir, pluginDataDir } = setupReviewableRepo();
+
+  for (const effort of ["extreme", "xhigh", "max"]) {
+    const result = run("node", [SCRIPT, "review", "--effort", effort], {
+      cwd: repo,
+      env: pluginDataEnv(pluginDataDir, binDir)
+    });
+
+    assert.notEqual(result.status, 0, `expected rejection for --effort ${effort}`);
+    assert.match(`${result.stdout}\n${result.stderr}`, /Unsupported reasoning effort/i);
+  }
+});
+
+test("review honors AGY_PRINT_TIMEOUT", () => {
+  // Why: agy's own 5m default kills large reviews with a "timeout waiting for response" ERROR
+  // envelope. The env override is the escape hatch and has to reach the argv.
+  const { repo, binDir, pluginDataDir, fakeAgyLog } = setupReviewableRepo();
+
+  const result = run("node", [SCRIPT, "review"], {
+    cwd: repo,
+    env: pluginDataEnv(pluginDataDir, binDir, { FAKE_AGY_LOG: fakeAgyLog, AGY_PRINT_TIMEOUT: "1h30m" })
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  const argv = lastFakeAgyArgv(fakeAgyLog);
+  assert.equal(argv[argv.indexOf("--print-timeout") + 1], "1h30m");
+});
+
+test("run delegates through fake agy and stores a finished job", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  installFakeAgy(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const result = run("node", [SCRIPT, "run", "check auth preflight"], {
+    cwd: repo,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Handled the requested task/);
+
+  withPluginData(pluginDataDir, () => {
+    const jobs = listJobs(repo);
+    assert.ok(jobs.length >= 1);
+    assert.equal(jobs[0].jobClass, "task");
+    assert.equal(jobs[0].status, "completed");
+    // Why: the conversation id only exists after the run. If it is not stored, --resume-last
+    // and the resume hint have nothing to continue.
+    assert.ok(jobs[0].threadId, "a completed run must record its agy conversation id");
+  });
+});
+
+test("a run that fails with an ERROR envelope is stored as failed with the agy error text", () => {
+  // Why: the failure arrives as exit 1 plus an ERROR envelope on stdout and an EMPTY stderr.
+  // A bridge that only reads stderr would store a failed run with no explanation, and a bridge
+  // that only reads the exit code of a status:"ERROR" envelope would store it as completed.
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  installFakeAgy(binDir, "fail-print");
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const result = run("node", [SCRIPT, "run", "do the thing"], {
+    cwd: repo,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+
+  assert.notEqual(result.status, 0);
+  assert.match(`${result.stdout}\n${result.stderr}`, /fake agy failed the print run/);
+
+  withPluginData(pluginDataDir, () => {
+    const jobs = listJobs(repo);
+    assert.equal(jobs[0].status, "failed");
+    // The stored record must carry the reason, or /agy:runs and /agy:show show a blank failure.
+    assert.match(
+      `${jobs[0].errorMessage ?? ""}
+${jobs[0].summary ?? ""}`,
+      /fake agy failed the print run/
+    );
+  });
+});
+
+test("a run that crashes without an envelope is stored as failed", () => {
+  // Why: no envelope at all must not be read as "an empty successful answer".
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  installFakeAgy(binDir, "crash-print");
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const result = run("node", [SCRIPT, "run", "do the thing"], {
+    cwd: repo,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+
+  assert.notEqual(result.status, 0);
+
+  withPluginData(pluginDataDir, () => {
+    const jobs = listJobs(repo);
+    assert.equal(jobs[0].status, "failed");
+    assert.equal(jobs[0].threadId ?? null, null);
+  });
+});
+
+test("--resume-last against a conversation agy no longer has fails instead of silently starting a new one", () => {
+  // Why: agy answers an unknown --conversation id with a warning and a BRAND NEW conversation.
+  // Adopting it would tell the user "resumed" while every bit of prior context is gone, and
+  // would then store the new id as if the old thread still existed.
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  installFakeAgy(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "a.txt"), "a\n");
+  run("git", ["add", "a.txt"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const jobId = withPluginData(pluginDataDir, () => {
+    const id = generateJobId("run");
+    const job = {
+      id,
+      kind: "task",
+      kindLabel: "delegate",
+      title: "Antigravity Delegate",
+      workspaceRoot: repo,
+      jobClass: "task",
+      summary: "earlier delegate run",
+      status: "completed",
+      phase: "done",
+      threadId: MISSING_CONVERSATION_ID,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+    writeJobFile(repo, id, job);
+    upsertJob(repo, job);
+    return id;
+  });
+
+  const result = run("node", [SCRIPT, "run", "--resume-last", "keep going"], {
+    cwd: repo,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+
+  assert.notEqual(result.status, 0, "resuming a missing conversation must not be reported as success");
+  assert.match(`${result.stdout}\n${result.stderr}`, /was not found/i);
+
+  withPluginData(pluginDataDir, () => {
+    const jobs = listJobs(repo);
+    const resumeJob = jobs.find((job) => job.id !== jobId);
+    assert.ok(resumeJob, "the resume attempt should be recorded as its own run");
+    assert.equal(resumeJob.status, "failed");
+    assert.equal(resumeJob.threadId ?? null, null, "the new conversation id must not be adopted");
+  });
+});
+
+test("runs and show surface the latest finished run", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  installFakeAgy(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "a.txt"), "a\n");
+  run("git", ["add", "a.txt"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const task = run("node", [SCRIPT, "run", "--json", "do a small thing"], {
+    cwd: repo,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+  assert.equal(task.status, 0, task.stderr);
+
+  const status = run("node", [SCRIPT, "runs", "--json"], {
+    cwd: repo,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+  assert.equal(status.status, 0, status.stderr);
+  const statusPayload = JSON.parse(status.stdout);
+  assert.ok(statusPayload.latestFinished);
+  assert.equal(statusPayload.latestFinished.status, "completed");
+  assert.equal(statusPayload.needsReview, undefined);
+
+  const result = run("node", [SCRIPT, "show"], {
+    cwd: repo,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Handled the requested task|conversation ID|Run:/i);
+});
+
+function processAlive(pid) {
+  if (process.platform === "win32") {
+    const tasklist = run("tasklist", ["/FI", `PID eq ${pid}`, "/NH"]);
+    return String(tasklist.stdout ?? "").includes(String(pid));
+  }
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    return error?.code !== "ESRCH";
+  }
+  // Zombies still accept kill(0); treat them as not running.
+  const ps = run("ps", ["-p", String(pid), "-o", "stat="]);
+  const stat = String(ps.stdout ?? "").trim().toUpperCase();
+  if (!stat || stat.includes("Z")) {
+    return false;
+  }
+  return true;
+}
+
+test("stop terminates a tracked sleeper process and marks run cancelled", () => {
+  // Why: a background run owns two processes (the Node worker and the agy child). Stopping only
+  // the bookkeeping would leave a real agy run alive, still editing the repository.
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  installFakeAgy(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "a.txt"), "a\n");
+  run("git", ["add", "a.txt"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const agent = spawn(process.execPath, ["-e", "setInterval(()=>{}, 1000)"], {
+    cwd: repo,
+    stdio: "ignore",
+    detached: true
+  });
+  agent.unref();
+  const bridge = spawn(process.execPath, ["-e", "setInterval(()=>{}, 1000)"], {
+    cwd: repo,
+    stdio: "ignore",
+    detached: true
+  });
+  bridge.unref();
+  const agentPid = agent.pid;
+  const bridgePid = bridge.pid;
+
+  const previous = process.env.CLAUDE_PLUGIN_DATA;
+  process.env.CLAUDE_PLUGIN_DATA = pluginDataDir;
+  try {
+    const jobId = generateJobId("run");
+    const jobsDir = path.join(resolveStateDir(repo), "jobs");
+    fs.mkdirSync(jobsDir, { recursive: true });
+    const logFile = path.join(jobsDir, `${jobId}.log`);
+    fs.writeFileSync(logFile, "", "utf8");
+    const job = {
+      id: jobId,
+      kind: "task",
+      kindLabel: "delegate",
+      title: "Antigravity Delegate",
+      workspaceRoot: repo,
+      jobClass: "task",
+      summary: "fake running",
+      status: "running",
+      phase: "running",
+      bridgePid,
+      pid: bridgePid,
+      agentPid,
+      logFile,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+    writeJobFile(repo, jobId, job);
+    upsertJob(repo, job);
+
+    const result = run("node", [SCRIPT, "stop", jobId, "--json"], {
+      cwd: repo,
+      env: pluginDataEnv(pluginDataDir, binDir)
+    });
+
+    assert.equal(result.status, 0, result.stderr);
+    const payload = JSON.parse(result.stdout);
+    assert.equal(payload.status, "cancelled");
+    assert.equal(payload.jobId, jobId);
+    assert.equal(payload.killDelivered, true);
+    assert.ok(payload.killTargets?.includes(agentPid));
+    assert.ok(payload.killTargets?.includes(bridgePid));
+
+    const jobs = listJobs(repo);
+    const cancelled = jobs.find((entry) => entry.id === jobId);
+    assert.equal(cancelled?.status, "cancelled");
+
+    // Both process trees must actually be dead.
+    assert.equal(processAlive(agentPid), false);
+    assert.equal(processAlive(bridgePid), false);
+  } finally {
+    if (previous == null) {
+      delete process.env.CLAUDE_PLUGIN_DATA;
+    } else {
+      process.env.CLAUDE_PLUGIN_DATA = previous;
+    }
+    for (const pid of [agentPid, bridgePid]) {
+      try {
+        process.kill(-pid, "SIGKILL");
+      } catch {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // already dead
+        }
+      }
+    }
+  }
+});
+
+test("enqueueBackgroundJob writes the job file before spawning the worker", async () => {
+  // Why: if the worker starts first it can finish and claim a terminal status before the job
+  // record exists, and the completed result is then written to nothing.
+  const { enqueueBackgroundJob } = await import("../plugins/agy/scripts/agy-bridge.mjs");
+  const repo = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  const previous = process.env.CLAUDE_PLUGIN_DATA;
+  process.env.CLAUDE_PLUGIN_DATA = pluginDataDir;
+
+  try {
+    const events = [];
+    const job = {
+      id: generateJobId("run"),
+      kind: "task",
+      kindLabel: "delegate",
+      title: "Antigravity Delegate",
+      workspaceRoot: repo,
+      jobClass: "task",
+      summary: "bg order",
+      write: false
+    };
+
+    const result = enqueueBackgroundJob(
+      repo,
+      job,
+      { kind: "task", cwd: repo, prompt: "hello", write: false, resumeLast: false, jobId: job.id },
+      {
+        spawnWorker(cwd, jobId) {
+          events.push("spawn");
+          const stored = readStoredJobFromDisk(repo, jobId);
+          events.push(stored ? "job-present-at-spawn" : "job-missing-at-spawn");
+          assert.ok(stored, "job file must exist before worker spawn");
+          assert.equal(stored.status, "queued");
+          assert.equal(stored.pid, null);
+          return { pid: 424242 };
+        }
+      }
+    );
+
+    assert.deepEqual(events, ["spawn", "job-present-at-spawn"]);
+    assert.equal(result.payload.status, "queued");
+    assert.equal(result.payload.pid, 424242);
+    assert.equal(result.payload.bridgePid, 424242);
+    const jobs = listJobs(repo);
+    assert.equal(jobs[0].pid, 424242);
+    // Why: agy assigns the conversation id only during the run, so a queued job has none.
+    // Anything that renders a queued job must tolerate that instead of printing a resume hint.
+    assert.equal(jobs[0].threadId ?? null, null);
+  } finally {
+    if (previous == null) {
+      delete process.env.CLAUDE_PLUGIN_DATA;
+    } else {
+      process.env.CLAUDE_PLUGIN_DATA = previous;
+    }
+  }
+});
+
+function readStoredJobFromDisk(workspaceRoot, jobId) {
+  const jobFile = path.join(resolveStateDir(workspaceRoot), "jobs", `${jobId}.json`);
+  if (!fs.existsSync(jobFile)) {
+    return null;
+  }
+  return JSON.parse(fs.readFileSync(jobFile, "utf8"));
+}
+
+test("import transfers the Claude transcript and prints the agy resume command", () => {
+  // Why: agy has no session import, so /agy:import is only useful if it hands back a real
+  // conversation id the user can resume with `agy --conversation <id>`.
+  const configDir = makeTempDir();
+  const projects = path.join(configDir, "projects", "demo");
+  fs.mkdirSync(projects, { recursive: true });
+  const sessionPath = path.join(projects, "sess-transfer.jsonl");
+  fs.writeFileSync(
+    sessionPath,
+    [
+      JSON.stringify({ type: "user", message: { role: "user", content: "port the plugin" } }),
+      JSON.stringify({
+        type: "assistant",
+        message: { role: "assistant", content: [{ type: "text", text: "runtime is ported" }] }
+      })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  const fakeAgyLog = path.join(pluginDataDir, "fake-agy.log");
+  installFakeAgy(binDir);
+  initGitRepo(repo);
+
+  const result = run("node", [SCRIPT, "import", "--source", sessionPath, "--json"], {
+    cwd: repo,
+    env: pluginDataEnv(pluginDataDir, binDir, {
+      CLAUDE_CONFIG_DIR: configDir,
+      FAKE_AGY_LOG: fakeAgyLog
+    })
+  });
+
+  assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`);
+  const payload = JSON.parse(result.stdout);
+  assert.match(payload.threadId, /^[0-9a-f-]{36}$/i);
+  assert.equal(payload.resumeCommand, `agy --conversation ${payload.threadId}`);
+  assert.match(payload.summary, /Loaded the transcript/);
+
+  // The transfer must be read-only: it is loading context, not authorising edits.
+  const argv = lastFakeAgyArgv(fakeAgyLog);
+  assert.equal(argv[argv.indexOf("--mode") + 1], "plan");
+  assert.ok(!argv.includes("--dangerously-skip-permissions"), argv.join(" "));
+  assert.match(argv[argv.indexOf("-p") + 1], /transcript of a Claude Code session/);
+});
+
+test("import refuses a transcript outside the Claude projects directory", () => {
+  // Why: --source is user-supplied. Without containment, /agy:import becomes a way to ship any
+  // file on disk into an external CLI.
+  const configDir = makeTempDir();
+  fs.mkdirSync(path.join(configDir, "projects"), { recursive: true });
+  const strayPath = path.join(makeTempDir(), "stray.jsonl");
+  fs.writeFileSync(strayPath, '{"type":"user","message":{"role":"user","content":"secret"}}\n', "utf8");
+
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  installFakeAgy(binDir);
+  initGitRepo(repo);
+
+  const result = run("node", [SCRIPT, "import", "--source", strayPath, "--json"], {
+    cwd: repo,
+    env: pluginDataEnv(pluginDataDir, binDir, { CLAUDE_CONFIG_DIR: configDir })
+  });
+
+  assert.notEqual(result.status, 0);
+  assert.match(`${result.stdout}\n${result.stderr}`, /only from|not found/i);
+});
+
+test("run-resume-candidate reports available after a completed run with conversation id", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  installFakeAgy(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "a.txt"), "a\n");
+  run("git", ["add", "a.txt"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const sessionId = "claude-session-1";
+  const task = run("node", [SCRIPT, "run", "first task"], {
+    cwd: repo,
+    env: pluginDataEnv(pluginDataDir, binDir, {
+      AGY_CC_SESSION_ID: sessionId
+    })
+  });
+  assert.equal(task.status, 0, task.stderr);
+
+  const candidate = run("node", [SCRIPT, "run-resume-candidate", "--json"], {
+    cwd: repo,
+    env: pluginDataEnv(pluginDataDir, binDir, {
+      AGY_CC_SESSION_ID: sessionId
+    })
+  });
+  assert.equal(candidate.status, 0, candidate.stderr);
+  const payload = JSON.parse(candidate.stdout);
+  assert.equal(payload.available, true);
+  assert.ok(payload.candidate?.threadId);
+});
+
+test("run-resume-candidate reports unavailable when the only run has no conversation id", () => {
+  // Why: a failed or in-flight run has threadId null. Offering it as a resume candidate would
+  // build `agy --conversation null` and start an unrelated conversation.
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  installFakeAgy(binDir, "fail-print");
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "a.txt"), "a\n");
+  run("git", ["add", "a.txt"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const sessionId = "claude-session-2";
+  run("node", [SCRIPT, "run", "first task"], {
+    cwd: repo,
+    env: pluginDataEnv(pluginDataDir, binDir, { AGY_CC_SESSION_ID: sessionId })
+  });
+
+  const candidate = run("node", [SCRIPT, "run-resume-candidate", "--json"], {
+    cwd: repo,
+    env: pluginDataEnv(pluginDataDir, binDir, { AGY_CC_SESSION_ID: sessionId })
+  });
+  assert.equal(candidate.status, 0, candidate.stderr);
+  assert.equal(JSON.parse(candidate.stdout).available, false);
+});

@@ -95,7 +95,7 @@ Read-only review of local git state:
 Runs:
 
 ```bash
-agy -p <prompt> --output-format json --mode plan --sandbox --print-timeout 30m
+agy -p <prompt> --add-dir <workspace> --output-format json --mode plan --sandbox --print-timeout 30m
 ```
 
 The working directory is the reviewed workspace (set at spawn time; `agy` has no `--cwd` flag). Optional: pass `--model` / `--effort` (`low`|`medium`|`high`). If omitted, agy chooses defaults.
@@ -113,7 +113,7 @@ Same target selection as review, with a design/risk critique prompt and structur
 Runs:
 
 ```bash
-agy -p <prompt> --output-format json --json-schema <schema> --mode plan --sandbox --print-timeout 30m
+agy -p <prompt> --add-dir <workspace> --output-format json --json-schema <schema> --mode plan --sandbox --print-timeout 30m
 ```
 
 Optional: same `--model` / `--effort` flags as review.
@@ -209,6 +209,11 @@ This plugin is a port of xAI's [grok-build-plugin-cc](https://github.com/xai-org
 - Read-only runs (review, critique, delegate without `--write`) use `--mode plan --sandbox`. Write runs (`--write`) use `--dangerously-skip-permissions`.
 - `AGY_PRINT_TIMEOUT` controls the `--print-timeout` passed to every run (default `30m`; the CLI default of 5 minutes is too short for large reviews).
 - Every run uses `--output-format json` so the conversation id can be captured; plain-text results are rendered from the envelope's `response`.
+- Every run also passes `--add-dir <workspace>`. Headless `agy` has no active workspace from the process `cwd` alone, so without this flag it cannot see the repo being reviewed, critiqued, or delegated into.
+- A failed run exits `1` with an `ERROR` envelope on stdout; the bridge reports the envelope's `error` string as the run's error message.
+- Resuming an unknown conversation id is reported as a failure. `agy` itself does not error on an unknown `--conversation <id>` — it silently starts a new conversation — so the bridge compares the returned conversation id against the requested one and reports a mismatch instead of adopting the new id.
+
+Note: `--sandbox` is accepted but is a no-op on Windows; `--mode plan` is the real read-only boundary for read-only runs.
 
 ## Development
 

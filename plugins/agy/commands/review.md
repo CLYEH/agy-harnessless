@@ -5,7 +5,7 @@ disable-model-invocation: true
 allowed-tools: Read, Glob, Grep, Bash(node:*), Bash(git:*), AskUserQuestion
 ---
 
-Run an Antigravity review through the plugin bridge (read-only: `--mode plan --sandbox`).
+Run an Antigravity review through the plugin bridge (read-only: `--mode plan --sandbox`, plus `--add-dir <workspace>`).
 
 Raw slash-command arguments:
 `$ARGUMENTS`

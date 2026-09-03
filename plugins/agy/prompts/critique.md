@@ -56,6 +56,7 @@ Every finding must include:
 - a confidence score from 0 to 1
 - a concrete recommendation
 Write the summary like a terse ship/no-ship assessment, not a neutral recap.
+Respond directly with the JSON. Do not create an implementation plan artifact.
 </structured_output_contract>
 
 <grounding_rules>

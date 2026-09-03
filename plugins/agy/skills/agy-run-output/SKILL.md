@@ -19,3 +19,4 @@ When the helper returns Antigravity output:
 - CRITICAL: After presenting review or critique findings, STOP. Do not make any code changes. Do not fix any issues. You MUST explicitly ask the user which issues, if any, they want fixed before touching a single file. Auto-applying fixes from a review is strictly forbidden, even if the fix is obvious.
 - If the helper reports malformed output or a failed Antigravity run, include the most actionable stderr lines and stop there instead of guessing.
 - If the helper reports that setup or authentication is required, direct the user to `/agy:check` and do not improvise alternate auth flows.
+- If the helper reports `Conversation <id> was not found`, tell the user the previous Antigravity conversation is gone and suggest `--fresh`.
