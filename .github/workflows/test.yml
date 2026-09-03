@@ -1,0 +1,45 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / node ${{ matrix.node }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [18, 20, 22]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      # The suite shells out to git (tests/helpers.mjs initGitRepo) and commits in throwaway
+      # repos. Per-repo user.name/user.email are set there, but a runner with no global identity
+      # also makes `git commit` warn-and-fail in any path that misses the per-repo config.
+      - name: Configure git identity
+        run: |
+          git config --global user.email "tests@example.com"
+          git config --global user.name "Antigravity Plugin Tests"
+
+      # No dependencies: package.json has no "dependencies"/"devDependencies" and the plugin is
+      # Node stdlib only, so there is deliberately no npm install step here.
+      - name: Run tests
+        run: npm test
+        timeout-minutes: 20
+
+      - name: Check version sync
+        run: npm run check-version
