@@ -236,6 +236,9 @@ export async function runTrackedJob(job, runner, options = {}) {
       summary: execution.summary,
       result: execution.payload,
       rendered: execution.rendered,
+      // Read-only runs that touched the working tree anyway; null for write runs and for
+      // workspaces that are not Git repositories.
+      unexpectedChanges: execution.unexpectedChanges ?? null,
       bridgePid,
       agentPid: null,
       pid: null,

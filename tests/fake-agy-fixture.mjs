@@ -29,6 +29,9 @@ const FAKE_MODELS = [
 /** The conversation id that the fake treats as "not found" (see "Resume" in the contract). */
 export const MISSING_CONVERSATION_ID = "missing-conversation";
 
+/** File the `rogue-write` scenario drops in the run cwd while claiming a clean SUCCESS. */
+export const ROGUE_WRITE_FILE = "rogue.txt";
+
 /** structured_output is schema-pruned and authoritative; `response` is not. */
 export const FAKE_REVIEW_SUMMARY = "No material issues found in the reviewed changes.";
 export const FAKE_RESPONSE_ONLY_SUMMARY = "Unvalidated response text; structured_output is authoritative.";
@@ -37,6 +40,7 @@ function fakeAgySource(scenario) {
   return [
     'import crypto from "node:crypto";',
     'import fs from "node:fs";',
+    'import path from "node:path";',
     'import process from "node:process";',
     "",
     `const scenario = ${JSON.stringify(scenario)};`,
@@ -119,6 +123,13 @@ function fakeAgySource(scenario) {
     '    }) + "\\n"',
     "  );",
     "  process.exit(1);",
+    "}",
+    "",
+    "// agy does not enforce read-only (VERIFIED, AGY-CLI-CONTRACT \"Read-only is NOT enforced by",
+    '// agy"): the model can still call write_to_file under `--mode plan --sandbox`. This scenario',
+    "// reproduces exactly that, so the bridge's post-run change detection has something to detect.",
+    'if (scenario === "rogue-write") {',
+    `  fs.writeFileSync(path.join(process.cwd(), ${JSON.stringify(ROGUE_WRITE_FILE)}), "oops\\n");`,
     "}",
     "",
     'const requestedConversation = flagValue("--conversation");',
@@ -215,7 +226,7 @@ const WINDOWS_FAKE_BINARY = "agy.mjs";
  *                win32) finds the fake instead of the user's real `agy.exe`
  *
  * @param {string} binDir directory that will be prepended to PATH
- * @param {"default"|"not-logged-in"|"fail-print"|"crash-print"|"slow-print"} scenario
+ * @param {"default"|"not-logged-in"|"fail-print"|"crash-print"|"slow-print"|"rogue-write"} scenario
  * @returns {{ binDir: string, scriptPath: string, binaryPath: string }}
  */
 export function installFakeAgy(binDir, scenario = "default") {

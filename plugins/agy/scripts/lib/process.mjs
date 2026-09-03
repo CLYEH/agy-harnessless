@@ -103,6 +103,15 @@ function processIsAlive(pid, killImpl) {
   return !isZombieProcess(pid);
 }
 
+function rootPidIsGone(killImpl, pid) {
+  try {
+    killImpl(pid, 0);
+  } catch (error) {
+    return error?.code === "ESRCH";
+  }
+  return false;
+}
+
 function tryKill(killImpl, pid, signal) {
   try {
     killImpl(pid, signal);
@@ -159,6 +168,15 @@ export function terminateProcessTree(pid, options = {}) {
 
     if (result.error) {
       throw result.error;
+    }
+
+    // taskkill can exit 255 with "The process with PID <child> (child process of PID <pid>)
+    // could not be terminated. Reason: The operation attempted is not supported." while the
+    // worker, the agy child and every process that matters are already gone. The exit code
+    // alone is therefore not evidence of failure: re-check the root pid and only report the
+    // kill as failed when it survived.
+    if (rootPidIsGone(killImpl, pid)) {
+      return { attempted: true, delivered: true, method: "taskkill" };
     }
 
     throw new Error(formatCommandFailure(result));

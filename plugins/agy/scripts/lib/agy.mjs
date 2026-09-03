@@ -15,10 +15,23 @@ const BINARY_ENV = "AGY_BINARY";
 const PRINT_TIMEOUT_ENV = "AGY_PRINT_TIMEOUT";
 // agy's own default is 5m, which is far too short for a review of a large diff.
 const DEFAULT_PRINT_TIMEOUT = "30m";
+// Windows PATHEXT default, used when the environment does not set one.
+const DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD";
+// Extensions that CreateProcess/execve can start directly, and the Windows
+// script shims that only a shell can start.
+const DIRECT_SPAWN_EXTENSIONS = new Set([".exe", ".com"]);
+const SHELL_SPAWN_EXTENSIONS = new Set([".cmd", ".bat"]);
+// agy does not enforce read-only: `--mode plan` only prepends a model-level
+// instruction, and workspace files stay writable (VERIFIED — a plan-mode run
+// called write_to_file and created the file). This preamble is the mitigation
+// that held in every probe, together with the bridge's post-run change
+// detection. It is best-effort, not a boundary.
+export const READ_ONLY_PREAMBLE =
+  "READ-ONLY RUN. You must not create, modify, or delete any file, and must not run commands that change repository state. If the task requires a change, describe the change instead of making it.";
 // In `--mode plan` agy answers almost any prompt with "I created an
 // implementation plan, please approve" instead of the answer itself, so
 // read-only runs have to say that the answer is the deliverable.
-const READ_ONLY_PROMPT_SUFFIX =
+export const DIRECT_ANSWER_SUFFIX =
   "Respond directly with your final answer. Do not create an implementation plan artifact.";
 const TRANSFER_PROMPT =
   "The following is a transcript of a Claude Code session in this repository. Load it as context, reply with a one-paragraph summary of where the work stands, and wait for further instructions.";
@@ -29,6 +42,63 @@ export function resolveAgyBinary(env = process.env) {
     return String(override).trim();
   }
   return DEFAULT_BINARY;
+}
+
+function isExecutableFile(candidate, platform) {
+  let stat;
+  try {
+    stat = fs.statSync(candidate);
+  } catch {
+    return false;
+  }
+  if (!stat.isFile()) {
+    return false;
+  }
+  if (platform === "win32") {
+    return true;
+  }
+  try {
+    fs.accessSync(candidate, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolve a bare command name against PATH by hand. `spawn(name, args, { shell: false })` does
+ * not search PATH for a shim on win32, and letting a shell do the search makes Node emit the
+ * DEP0190 deprecation warning (`shell: true` together with an args array) on every invocation.
+ * On win32 each PATHEXT extension is tried before the bare name, as the command processor does.
+ */
+function findBinaryOnPath(name, env, platform) {
+  if (name.includes("/") || name.includes("\\")) {
+    return null;
+  }
+  // `process.env` is case-insensitive on win32, but a caller-supplied plain object is not.
+  const rawPath = env?.PATH ?? env?.Path ?? "";
+  const directories = String(rawPath).split(path.delimiter).filter(Boolean);
+  const candidateNames =
+    platform === "win32"
+      ? [
+          ...String(env?.PATHEXT ?? env?.Pathext ?? DEFAULT_PATHEXT)
+            .split(";")
+            .map((extension) => extension.trim())
+            .filter(Boolean)
+            .map((extension) => `${name}${extension}`),
+          name
+        ]
+      : [name];
+
+  for (const directory of directories) {
+    for (const candidateName of candidateNames) {
+      const candidate = path.join(directory, candidateName);
+      if (isExecutableFile(candidate, platform)) {
+        return candidate;
+      }
+    }
+  }
+  return null;
 }
 
 /**
@@ -43,11 +113,15 @@ export function resolveAgyBinary(env = process.env) {
  *   - `.mjs` / `.cjs` / `.js`: run as `process.execPath <script> <args...>`, shell false. This is
  *     what lets the test fixture stand in for agy on all three platforms.
  *   - absolute path: spawn it directly, shell false.
- *   - bare name (the default `agy`): unchanged upstream behavior. `shell: null` means "keep the
- *     call site's own default" — runCommand resolves shims through `SHELL` or true on win32,
- *     while the headless spawn stays shell false.
+ *   - bare name found on PATH as a real executable (`.exe`/`.com`, or extension-less with the
+ *     executable bit on POSIX): spawn the absolute path, shell false. This is the real `agy`.
+ *   - bare name found on PATH as a `.cmd`/`.bat` shim: only a shell can start those, so shell
+ *     true (the shell is then cmd.exe, which keeps backslashes, not the Git Bash `SHELL`).
+ *   - bare name not found: unchanged upstream behavior. `shell: null` means "keep the call
+ *     site's own default" — runCommand resolves shims through `SHELL` or true on win32, while
+ *     the headless spawn stays shell false.
  */
-export function resolveAgyCommand(env = process.env, binaryOverride = null) {
+export function resolveAgyCommand(env = process.env, binaryOverride = null, platform = process.platform) {
   const binary = binaryOverride ?? resolveAgyBinary(env);
   if (/\.(mjs|cjs|js)$/i.test(binary)) {
     return { command: process.execPath, prefixArgs: [binary], shell: false };
@@ -55,6 +129,18 @@ export function resolveAgyCommand(env = process.env, binaryOverride = null) {
   if (path.isAbsolute(binary)) {
     return { command: binary, prefixArgs: [], shell: false };
   }
+
+  const resolved = findBinaryOnPath(binary, env, platform);
+  if (resolved) {
+    const extension = path.extname(resolved).toLowerCase();
+    if (DIRECT_SPAWN_EXTENSIONS.has(extension) || (platform !== "win32" && !extension)) {
+      return { command: resolved, prefixArgs: [], shell: false };
+    }
+    if (SHELL_SPAWN_EXTENSIONS.has(extension)) {
+      return { command: resolved, prefixArgs: [], shell: true };
+    }
+  }
+
   return { command: binary, prefixArgs: [], shell: null };
 }
 
@@ -242,10 +328,12 @@ function buildHeadlessArgs(prompt, options = {}) {
     args.push("--effort", options.effort);
   }
   if (options.readOnly) {
-    // Plan mode is the real read-only boundary: the agent writes a plan
-    // artifact instead of touching files, even on a machine whose
-    // toolPermission is always-proceed. --sandbox is a no-op on Windows but is
-    // kept for POSIX terminal sandboxing.
+    // Plan mode is a model-level instruction, not a boundary: agy prepends the
+    // /plan prefix but workspace files stay writable, so a plan-mode run can
+    // still call write_to_file (VERIFIED). The READ_ONLY_PREAMBLE and the
+    // bridge's post-run change detection are the mitigation; these flags only
+    // bias the model. --sandbox restricts the terminal on POSIX and is a no-op
+    // on Windows.
     args.push("--mode", "plan", "--sandbox");
   }
   if (options.write) {
@@ -287,12 +375,16 @@ export function runHeadlessAgent(cwd, options = {}) {
     return Promise.reject(new Error("A prompt is required for this Antigravity run."));
   }
 
-  const prompt = options.readOnly ? `${basePrompt}\n\n${READ_ONLY_PROMPT_SUFFIX}` : basePrompt;
+  const prompt = options.readOnly
+    ? `${READ_ONLY_PREAMBLE}\n\n${basePrompt}\n\n${DIRECT_ANSWER_SUFFIX}`
+    : basePrompt;
   const requestedSessionId = options.resumeSessionId ?? null;
 
+  // The directory named by --add-dir and the directory the child runs in must be the same one.
+  const resolvedCwd = path.resolve(options.cwd ?? cwd);
   const args = buildHeadlessArgs(prompt, {
     ...options,
-    cwd: path.resolve(options.cwd ?? cwd)
+    cwd: resolvedCwd
   });
 
   const platform = options.platform ?? process.platform;
@@ -303,10 +395,12 @@ export function runHeadlessAgent(cwd, options = {}) {
   const { command, prefixArgs, shell } = resolveAgyCommand(options.env ?? process.env, binary);
 
   return new Promise((resolve, reject) => {
-    // shell: false always. Prompts carry quotes, `$`, backticks, `%` and
-    // newlines, and agy is a real executable on every supported platform.
+    // shell: false unless resolveAgyCommand found a `.cmd`/`.bat` shim, which no
+    // platform can start without one. Prompts carry quotes, `$`, backticks, `%`
+    // and newlines, and the real agy is an executable everywhere, so the shell
+    // is never in the path of a real run.
     const child = spawn(command, [...prefixArgs, ...args], {
-      cwd,
+      cwd: resolvedCwd,
       env: options.env ?? process.env,
       stdio: ["ignore", "pipe", "pipe"],
       detached,

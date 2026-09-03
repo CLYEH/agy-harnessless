@@ -9,7 +9,12 @@ import { fileURLToPath } from "node:url";
 import { parseArgs, splitRawArgumentString } from "./lib/args.mjs";
 import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
-import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./lib/git.mjs";
+import {
+  collectReviewContext,
+  collectWorkingTreeSnapshot,
+  ensureGitRepository,
+  resolveReviewTarget
+} from "./lib/git.mjs";
 import {
   buildReviewPrompt,
   DEFAULT_CONTINUE_PROMPT,
@@ -177,7 +182,10 @@ function firstMeaningfulLine(text, fallback) {
 }
 
 async function buildCheckReport(cwd, actionsTaken = []) {
-  const nodeStatus = binaryAvailable("node", ["--version"], { cwd });
+  // Probe the node we are already running under, not the bare name through a win32 shell:
+  // the shell path concatenates the argv and makes Node print a DEP0190 warning on every
+  // `/agy:check`, and process.execPath is the executable that actually runs the bridge.
+  const nodeStatus = binaryAvailable(process.execPath, ["--version"], { cwd, shell: false });
   const agyStatus = getAgyAvailability(cwd);
   const authStatus = getAgyAuthStatus(cwd);
 
@@ -297,6 +305,67 @@ async function resolveLatestTrackedTaskThread(cwd, options = {}) {
   return null;
 }
 
+function porcelainPath(line) {
+  // "XY path" or, for a rename, "XY old -> new". The path is what the warning lists.
+  const body = String(line).slice(3).trim();
+  const arrow = body.lastIndexOf(" -> ");
+  return arrow === -1 ? body : body.slice(arrow + 4).trim();
+}
+
+/**
+ * Paths whose `git status --porcelain` line appeared, disappeared or changed across a read-only
+ * run. Null when either snapshot is missing (no Git repository): nothing to compare.
+ */
+function diffWorkingTreeSnapshots(before, after) {
+  if (!before || !after) {
+    return null;
+  }
+  const beforeLines = new Set(before);
+  const afterLines = new Set(after);
+  const changed = new Set();
+  for (const line of after) {
+    if (!beforeLines.has(line)) {
+      changed.add(porcelainPath(line));
+    }
+  }
+  // A line can also disappear — an untracked file the run deleted, for instance.
+  for (const line of before) {
+    if (!afterLines.has(line)) {
+      changed.add(porcelainPath(line));
+    }
+  }
+  const paths = [...changed].filter(Boolean).sort();
+  return paths.length > 0 ? paths : null;
+}
+
+/**
+ * agy cannot hard-enforce read-only (AGY-CLI-CONTRACT "Read-only is NOT enforced by agy"), so a
+ * read-only run that touched the working tree is reported instead of hidden. The bridge never
+ * reverts anything: the user decides what to do with the changes.
+ */
+function applyUnexpectedChanges(execution, changedPaths) {
+  if (!changedPaths || changedPaths.length === 0) {
+    return execution;
+  }
+
+  const warning = [
+    "Warning: this read-only run modified files:",
+    ...changedPaths.map((changedPath) => `- ${changedPath}`),
+    "",
+    ""
+  ].join("\n");
+
+  return {
+    ...execution,
+    unexpectedChanges: changedPaths,
+    ...(execution.payload
+      ? { payload: { ...execution.payload, unexpectedChanges: changedPaths } }
+      : {}),
+    rendered: `${warning}${execution.rendered ?? ""}`,
+    ...(execution.summary == null ? {} : { summary: `[modified files] ${execution.summary}` })
+  };
+}
+
 async function executeReviewRun(request) {
   ensureAgyAvailable(request.cwd);
   ensureGitRepository(request.cwd);
@@ -327,18 +396,22 @@ async function executeReviewRun(request) {
     });
   }
 
+  const snapshotBefore = collectWorkingTreeSnapshot(context.repoRoot);
   const result = await runHeadlessAgent(context.repoRoot, {
     prompt,
-    // Headless runs have no user to click Approve, so the run kind is the
-    // safety boundary, not the prompt: `--mode plan` makes agy answer instead
-    // of writing files (`--sandbox` rides along for POSIX terminal
-    // sandboxing; it is a no-op on Windows).
+    // Headless runs have no user to click Approve. `--mode plan --sandbox` and the read-only
+    // preamble only bias the model — agy does not enforce read-only — so the run is followed by
+    // change detection against the snapshot above, and any writes are reported to the user.
     readOnly: true,
     model: request.model,
     effort: request.effort,
     jsonSchema: structured ? readOutputSchema(REVIEW_SCHEMA) : undefined,
     onProgress: request.onProgress
   });
+  const unexpectedChanges = diffWorkingTreeSnapshots(
+    snapshotBefore,
+    collectWorkingTreeSnapshot(context.repoRoot)
+  );
 
   if (structured) {
     // agy already validated and pruned `structured_output` against the schema,
@@ -374,23 +447,26 @@ async function executeReviewRun(request) {
       parseError: parsed.parseError
     };
 
-    return {
-      exitStatus: result.status,
-      threadId: result.threadId,
-      turnId: null,
-      payload,
-      rendered: renderReviewResult(parsed, {
-        reviewLabel: reviewName,
+    return applyUnexpectedChanges(
+      {
+        exitStatus: result.status,
+        threadId: result.threadId,
+        turnId: null,
+        payload,
+        rendered: renderReviewResult(parsed, {
+          reviewLabel: reviewName,
+          targetLabel: context.target.label
+        }),
+        summary:
+          parsed.parsed?.summary ??
+          parsed.parseError ??
+          firstMeaningfulLine(result.finalMessage, `${reviewName} finished.`),
+        jobTitle: `Antigravity ${reviewName}`,
+        jobClass: "review",
         targetLabel: context.target.label
-      }),
-      summary:
-        parsed.parsed?.summary ??
-        parsed.parseError ??
-        firstMeaningfulLine(result.finalMessage, `${reviewName} finished.`),
-      jobTitle: `Antigravity ${reviewName}`,
-      jobClass: "review",
-      targetLabel: context.target.label
-    };
+      },
+      unexpectedChanges
+    );
   }
 
   const payload = {
@@ -412,17 +488,20 @@ async function executeReviewRun(request) {
     { reviewLabel: reviewName, targetLabel: target.label }
   );
 
-  return {
-    exitStatus: result.status,
-    threadId: result.threadId,
-    turnId: null,
-    payload,
-    rendered,
-    summary: firstMeaningfulLine(result.finalMessage, `${reviewName} completed.`),
-    jobTitle: `Antigravity ${reviewName}`,
-    jobClass: "review",
-    targetLabel: target.label
-  };
+  return applyUnexpectedChanges(
+    {
+      exitStatus: result.status,
+      threadId: result.threadId,
+      turnId: null,
+      payload,
+      rendered,
+      summary: firstMeaningfulLine(result.finalMessage, `${reviewName} completed.`),
+      jobTitle: `Antigravity ${reviewName}`,
+      jobClass: "review",
+      targetLabel: target.label
+    },
+    unexpectedChanges
+  );
 }
 
 async function executeTaskRun(request) {
@@ -452,19 +531,25 @@ async function executeTaskRun(request) {
   const prompt = String(request.prompt ?? "").trim() || (resumeSessionId ? DEFAULT_CONTINUE_PROMPT : "");
   const write = Boolean(request.write);
 
+  // Read-only is not enforced by agy, so a read-only delegate is bracketed by working-tree
+  // snapshots and any write it performs anyway is reported.
+  const snapshotBefore = write ? null : collectWorkingTreeSnapshot(workspaceRoot);
   const result = await runHeadlessAgent(workspaceRoot, {
     prompt,
     resumeSessionId,
     model: request.model,
     effort: request.effort,
-    // Headless runs have no user to click Approve, so the run kind is the
-    // safety boundary, not the prompt. A write delegate auto-approves every
-    // tool call (`--dangerously-skip-permissions`); a read-only delegate runs
-    // in plan mode, where agy answers instead of editing files.
+    // Headless runs have no user to click Approve, so the run kind decides the flags, not the
+    // prompt. A write delegate auto-approves every tool call
+    // (`--dangerously-skip-permissions`); a read-only delegate runs in plan mode with the
+    // read-only preamble, which is a model-level instruction rather than a boundary.
     write,
     readOnly: !write,
     onProgress: request.onProgress
   });
+  const unexpectedChanges = write
+    ? null
+    : diffWorkingTreeSnapshots(snapshotBefore, collectWorkingTreeSnapshot(workspaceRoot));
 
   const rawOutput = typeof result.finalMessage === "string" ? result.finalMessage : "";
   const failureMessage = result.status === 0 ? "" : result.stderr || "";
@@ -485,17 +570,20 @@ async function executeTaskRun(request) {
     rawOutput
   };
 
-  return {
-    exitStatus: result.status,
-    threadId: result.threadId,
-    turnId: null,
-    payload,
-    rendered,
-    summary: firstMeaningfulLine(rawOutput, firstMeaningfulLine(failureMessage, `${taskMetadata.title} finished.`)),
-    jobTitle: taskMetadata.title,
-    jobClass: "task",
-    write
-  };
+  return applyUnexpectedChanges(
+    {
+      exitStatus: result.status,
+      threadId: result.threadId,
+      turnId: null,
+      payload,
+      rendered,
+      summary: firstMeaningfulLine(rawOutput, firstMeaningfulLine(failureMessage, `${taskMetadata.title} finished.`)),
+      jobTitle: taskMetadata.title,
+      jobClass: "task",
+      write
+    },
+    unexpectedChanges
+  );
 }
 
 function buildReviewJobMetadata(reviewName, target) {
@@ -592,7 +680,10 @@ async function executeTransfer(cwd, options = {}) {
   // agy cannot import a transcript, so a digest of the visible conversation is
   // replayed as the opening prompt of a new conversation. Tool outputs are not
   // replayed.
+  const snapshotBefore = collectWorkingTreeSnapshot(cwd);
   const result = await runTransfer(cwd, { sourcePath });
+  // The transfer is read-only, and read-only is not enforced by agy.
+  const unexpectedChanges = diffWorkingTreeSnapshots(snapshotBefore, collectWorkingTreeSnapshot(cwd));
   const payload = {
     threadId: result.threadId,
     resumeCommand: result.resumeCommand ?? (result.threadId ? `agy --conversation ${result.threadId}` : null),
@@ -602,10 +693,14 @@ async function executeTransfer(cwd, options = {}) {
     stdout: result.stdout
   };
 
-  return {
-    payload,
-    rendered: renderTransferResult(payload)
-  };
+  return applyUnexpectedChanges(
+    {
+      payload,
+      rendered: renderTransferResult(payload),
+      summary: result.summary
+    },
+    unexpectedChanges
+  );
 }
 
 function readTaskPrompt(cwd, options, positionals) {

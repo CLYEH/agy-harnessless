@@ -5,7 +5,13 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-import { FAKE_REVIEW_SUMMARY, MISSING_CONVERSATION_ID, buildEnv, installFakeAgy } from "./fake-agy-fixture.mjs";
+import {
+  FAKE_REVIEW_SUMMARY,
+  MISSING_CONVERSATION_ID,
+  ROGUE_WRITE_FILE,
+  buildEnv,
+  installFakeAgy
+} from "./fake-agy-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
 import {
   generateJobId,
@@ -80,6 +86,26 @@ test("check reports not ready when models probe fails", () => {
   assert.equal(payload.auth.loggedIn, false);
   assert.ok(payload.nextSteps.length > 0);
   assert.match(payload.nextSteps.join("\n"), /agy models/);
+});
+
+test("check does not print a Node deprecation warning to the user's terminal", () => {
+  // Why: /agy:check is the first command a user runs, and its stderr is shown verbatim. Node 24
+  // prints DEP0190 for every spawn that passes an args array together with shell: true, so the
+  // bridge's own probes must not use a shell. The warning made `check` look broken and, more
+  // importantly, marks a spawn whose argv the shell would re-parse — the exact hazard
+  // CROSS-PLATFORM forbids for anything carrying user text. On Node < 24 nothing prints it, so
+  // this test is a no-op there and a real guard on 24+.
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  installFakeAgy(binDir);
+
+  const result = run("node", [SCRIPT, "check", "--json"], {
+    cwd: ROOT,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  assert.doesNotMatch(result.stderr, /DEP0190/, result.stderr);
 });
 
 test("check ignores legacy review-gate flags as unknown options", () => {
@@ -417,6 +443,133 @@ test("runs and show surface the latest finished run", () => {
   assert.match(result.stdout, /Handled the requested task|conversation ID|Run:/i);
 });
 
+// Post-run change detection (PORT-MAP "Post-run change detection", AGY-CLI-CONTRACT "Read-only is
+// NOT enforced by agy"). agy answers SUCCESS whether or not it wrote to the repository, and the
+// `rogue-write` fixture reproduces exactly that: a normal SUCCESS envelope plus a file the run
+// was never allowed to create. Comparing the working tree before and after the run is the only
+// feedback loop that tells a user their read-only review touched the repo.
+const CHANGE_WARNING = /Warning: this read-only run modified files:/;
+const MODIFIED_SUMMARY_PREFIX = "[modified files] ";
+
+function setupRogueRepo(scenario = "rogue-write") {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  installFakeAgy(binDir, scenario);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "src.js"), "export const value = 1;\n");
+  run("git", ["add", "src.js"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  return { repo, binDir, pluginDataDir };
+}
+
+test("a read-only run warns about files agy wrote behind its back and records them on the job", () => {
+  const { repo, binDir, pluginDataDir } = setupRogueRepo();
+
+  const result = run("node", [SCRIPT, "run", "audit the auth boundary"], {
+    cwd: repo,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(
+    fs.existsSync(path.join(repo, ROGUE_WRITE_FILE)),
+    true,
+    "the rogue-write fixture must actually have written the file the run is warned about"
+  );
+  assert.match(result.stdout, CHANGE_WARNING);
+  assert.match(result.stdout, new RegExp(ROGUE_WRITE_FILE.replace(".", "\\.")));
+  // Why the ordering: the answer reads like a clean success ("Handled the requested task"). If
+  // the warning came after it, a user skimming the top of the output would never learn that a
+  // read-only run edited the repository.
+  assert.ok(
+    result.stdout.indexOf("Warning: this read-only run modified files:") <
+      result.stdout.indexOf("Handled the requested task"),
+    `the warning must precede the model answer:\n${result.stdout}`
+  );
+
+  withPluginData(pluginDataDir, () => {
+    const indexed = listJobs(repo)[0];
+    // The stored job record is what /agy:show reads, so it has to name the files.
+    const stored = readStoredJobFromDisk(repo, indexed.id);
+    assert.ok(
+      Array.isArray(stored.unexpectedChanges),
+      `expected unexpectedChanges array, got ${JSON.stringify(stored.unexpectedChanges)}`
+    );
+    assert.ok(
+      stored.unexpectedChanges.some((entry) => String(entry).includes(ROGUE_WRITE_FILE)),
+      `unexpectedChanges must name the written file: ${JSON.stringify(stored.unexpectedChanges)}`
+    );
+    // Why the summary prefix: /agy:runs renders the run index, which carries the summary but not
+    // the file list. Without the prefix a run that silently modified the tree is
+    // indistinguishable there from a clean one.
+    assert.ok(
+      String(indexed.summary ?? "").startsWith(MODIFIED_SUMMARY_PREFIX),
+      `summary must start with "${MODIFIED_SUMMARY_PREFIX}", got ${JSON.stringify(indexed.summary)}`
+    );
+  });
+});
+
+test("a --write run does not warn about the files it was asked to change", () => {
+  // Why: /agy:delegate --write exists to change the repository. Warning about its own edits (or
+  // tagging the summary "[modified files]") would train users to ignore the warning that matters.
+  const { repo, binDir, pluginDataDir } = setupRogueRepo();
+
+  const result = run("node", [SCRIPT, "run", "--write", "make the change"], {
+    cwd: repo,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(fs.existsSync(path.join(repo, ROGUE_WRITE_FILE)), true);
+  assert.doesNotMatch(result.stdout, CHANGE_WARNING);
+
+  withPluginData(pluginDataDir, () => {
+    const indexed = listJobs(repo)[0];
+    const stored = readStoredJobFromDisk(repo, indexed.id);
+    assert.equal(stored.unexpectedChanges ?? null, null, JSON.stringify(stored.unexpectedChanges));
+    assert.ok(
+      !String(indexed.summary ?? "").startsWith(MODIFIED_SUMMARY_PREFIX),
+      `a write run must not be tagged as unexpectedly modified: ${JSON.stringify(indexed.summary)}`
+    );
+  });
+});
+
+test("review --wait warns when the reviewed repository was modified by the review itself", () => {
+  // Why: /agy:review is the command users pick precisely because they believe it cannot touch
+  // their tree. It is the read-only path with the largest prompt, so it is the one where the
+  // preamble is most likely to be ignored by the model.
+  const { repo, binDir, pluginDataDir } = setupRogueRepo();
+  fs.writeFileSync(path.join(repo, "src.js"), "export const value = 2;\n");
+
+  const result = run("node", [SCRIPT, "review", "--wait"], {
+    cwd: repo,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(fs.existsSync(path.join(repo, ROGUE_WRITE_FILE)), true);
+  assert.match(result.stdout, CHANGE_WARNING);
+  assert.match(result.stdout, new RegExp(ROGUE_WRITE_FILE.replace(".", "\\.")));
+});
+
+test("a read-only review does not warn about changes that were already in the tree", () => {
+  // Why: the warning is only useful if it means "this run did it". A review of a dirty working
+  // tree is the normal case, so blaming pre-existing edits on the run would make the warning
+  // noise and hide the real event.
+  const { repo, binDir, pluginDataDir } = setupRogueRepo("default");
+  fs.writeFileSync(path.join(repo, "src.js"), "export const value = 2;\n");
+  fs.writeFileSync(path.join(repo, "untracked-before.txt"), "mine\n");
+
+  const result = run("node", [SCRIPT, "review", "--wait"], {
+    cwd: repo,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.stdout, CHANGE_WARNING);
+});
+
 function processAlive(pid) {
   if (process.platform === "win32") {
     const tasklist = run("tasklist", ["/FI", `PID eq ${pid}`, "/NH"]);
@@ -527,6 +680,111 @@ test("stop terminates a tracked sleeper process and marks run cancelled", () => 
           // already dead
         }
       }
+    }
+  }
+});
+
+function killPidTree(pid) {
+  if (!Number.isFinite(pid) || pid <= 0) {
+    return;
+  }
+  if (process.platform === "win32") {
+    run("taskkill", ["/PID", String(pid), "/T", "/F"]);
+    return;
+  }
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // already dead
+    }
+  }
+}
+
+async function waitForStoredJob(repo, pluginDataDir, jobId, predicate, timeoutMs = 30000) {
+  const deadline = Date.now() + timeoutMs;
+  let stored = null;
+  for (;;) {
+    stored = withPluginData(pluginDataDir, () => readStoredJobFromDisk(repo, jobId));
+    if (stored && predicate(stored)) {
+      return stored;
+    }
+    if (Date.now() >= deadline) {
+      return stored;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+test("stop on a live background run leaves the workspace usable", async () => {
+  // Why: this is the /agy:stop defect found in the Phase 4 DoD run. stop kills the agy child,
+  // the detached run-worker wakes up to record its own terminal status and takes the state
+  // lock, and stop's next kill removes the worker while it holds the lock. The leftover
+  // state.json.lock is not cosmetic: every later state write in that workspace then fails with
+  // "Timed out acquiring state lock" until a human deletes the file by hand, so one stop
+  // bricks the repository's run history.
+  //
+  // The race is real but not deterministic — the fake agy sleeps, so which of the two kills
+  // lands first is up to the OS scheduler. The assertions are kept regardless: they are the
+  // guard for the stale-lock recovery path, and they fail loudly if stop ever leaves a lock.
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  installFakeAgy(binDir, "slow-print");
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "a.txt"), "a\n");
+  run("git", ["add", "a.txt"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const env = pluginDataEnv(pluginDataDir, binDir, { FAKE_AGY_SLEEP_MS: "30000" });
+
+  const launch = run("node", [SCRIPT, "run", "--background", "--json", "write a long essay"], {
+    cwd: repo,
+    env
+  });
+  assert.equal(launch.status, 0, `${launch.stdout}\n${launch.stderr}`);
+  const jobId = JSON.parse(launch.stdout).jobId;
+
+  const pids = [];
+  try {
+    // Stop must race a worker that is actually mid-run, which is only true once the worker has
+    // recorded the pid of the agy child it spawned.
+    const running = await waitForStoredJob(
+      repo,
+      pluginDataDir,
+      jobId,
+      (job) => job.status === "running" && Number.isFinite(job.agentPid)
+    );
+    assert.ok(running, `background job ${jobId} never wrote a job file`);
+    assert.equal(running.status, "running", JSON.stringify(running));
+    assert.ok(Number.isFinite(running.agentPid), `no agy child pid recorded: ${JSON.stringify(running)}`);
+    pids.push(running.agentPid, running.bridgePid);
+
+    const stopResult = run("node", [SCRIPT, "stop", jobId], { cwd: repo, env });
+    assert.equal(stopResult.status, 0, `${stopResult.stdout}\n${stopResult.stderr}`);
+    assert.match(stopResult.stdout, /Stopped/);
+
+    const runsResult = run("node", [SCRIPT, "runs", "--json"], { cwd: repo, env });
+    assert.equal(runsResult.status, 0, `${runsResult.stdout}\n${runsResult.stderr}`);
+    const runsPayload = JSON.parse(runsResult.stdout);
+    const stopped = [...runsPayload.running, runsPayload.latestFinished, ...runsPayload.recent]
+      .filter(Boolean)
+      .find((job) => job.id === jobId);
+    assert.equal(stopped?.status, "cancelled", JSON.stringify(runsPayload));
+
+    const lockPath = withPluginData(pluginDataDir, () =>
+      path.join(resolveStateDir(repo), "state.json.lock")
+    );
+    assert.equal(
+      fs.existsSync(lockPath),
+      false,
+      `stop left a state lock behind; every later run in this workspace would fail: ${lockPath}`
+    );
+  } finally {
+    for (const pid of pids) {
+      killPidTree(pid);
     }
   }
 });

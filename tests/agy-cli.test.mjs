@@ -10,13 +10,16 @@ import {
   buildEnv,
   installFakeAgy
 } from "./fake-agy-fixture.mjs";
-import { makeTempDir, run } from "./helpers.mjs";
+import { makeTempDir, run, writeExecutable } from "./helpers.mjs";
 import {
+  DIRECT_ANSWER_SUFFIX,
+  READ_ONLY_PREAMBLE,
   buildReviewPrompt,
   getAgyAuthStatus,
   getAgyAvailability,
   parseStructuredOutput,
   resolveAgyBinary,
+  resolveAgyCommand,
   runHeadlessAgent,
   runTransfer
 } from "../plugins/agy/scripts/lib/agy.mjs";
@@ -24,6 +27,55 @@ import { buildTranscriptDigest } from "../plugins/agy/scripts/lib/claude-session
 import { runCommand } from "../plugins/agy/scripts/lib/process.mjs";
 
 const READ_ONLY_SUFFIX = /Respond directly with your final answer\. Do not create an implementation plan artifact\./;
+
+/**
+ * A read-only prompt is framed on both ends: the preamble states the no-write rule before agy
+ * reads the task, the suffix stops plan mode from answering with a plan artifact. Position is
+ * part of the contract — a preamble buried in the middle of a large review prompt is one more
+ * paragraph the model skims past.
+ */
+function assertReadOnlyFraming(prompt, label) {
+  assert.ok(
+    prompt.startsWith(READ_ONLY_PREAMBLE),
+    `${label}: prompt must open with the read-only preamble, got: ${JSON.stringify(prompt.slice(0, 160))}`
+  );
+  assert.ok(
+    prompt.trimEnd().endsWith(DIRECT_ANSWER_SUFFIX),
+    `${label}: prompt must close with the direct-answer suffix, got: ${JSON.stringify(prompt.slice(-160))}`
+  );
+}
+
+function lastFakeAgyArgv(logPath) {
+  const printRun = fs
+    .readFileSync(logPath, "utf8")
+    .trim()
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => JSON.parse(line))
+    .reverse()
+    .find((entry) => entry.argv?.includes("-p"));
+  assert.ok(printRun, "expected a headless agy -p invocation");
+  return printRun.argv;
+}
+
+/**
+ * PATH for a bare-name resolution test. `process.env` is deliberately NOT spread in: the
+ * developer's real `agy.exe` is on PATH here, and a lookup that reached it would make the test
+ * pass for the wrong reason (and, on a machine without agy, fail for the wrong reason). Both
+ * spellings are set because a plain object is case-sensitive while win32 `process.env` is not.
+ */
+function pathOnlyEnv(...dirs) {
+  const value = dirs.join(path.delimiter);
+  return {
+    PATH: value,
+    Path: value,
+    PATHEXT: process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD"
+  };
+}
+
+function samePath(a, b) {
+  return fs.realpathSync.native(a) === fs.realpathSync.native(b);
+}
 
 function fakeAgy(scenario = "default") {
   const binDir = makeTempDir();
@@ -45,6 +97,82 @@ function valueOf(args, flag) {
 test("resolveAgyBinary prefers AGY_BINARY override", () => {
   assert.equal(resolveAgyBinary({ AGY_BINARY: "/custom/agy" }), "/custom/agy");
   assert.equal(resolveAgyBinary({}), "agy");
+});
+
+// resolveAgyCommand is the single place that decides HOW agy is launched. Every row below is a
+// production path, and the shell flag is the load-bearing part: prompts carry quotes, `$`,
+// backticks, `%` and newlines, so anything spawned through a shell corrupts them (or worse, runs
+// them). See docs/CROSS-PLATFORM.md "Spawning" and docs/PORT-MAP.md "resolveAgyCommand".
+
+test("resolveAgyCommand runs a .mjs/.cjs/.js binary through node without a shell", () => {
+  // Why: this row is what makes the test fixture hermetic on all three platforms. On Windows
+  // nothing but a PE image can be spawned with shell:false, so the fake agy has to be a script.
+  for (const extension of ["mjs", "cjs", "js"]) {
+    const script = path.join(makeTempDir(), `agy.${extension}`);
+    const resolved = resolveAgyCommand({ AGY_BINARY: script });
+    assert.equal(resolved.command, process.execPath, extension);
+    assert.deepEqual(resolved.prefixArgs, [script], extension);
+    assert.equal(resolved.shell, false, extension);
+  }
+});
+
+test("resolveAgyCommand spawns an absolute AGY_BINARY directly without a shell", () => {
+  // Why: an absolute Windows path handed to a shell under Git Bash loses its backslashes
+  // (`C:\\Users\\...` arrives as `C:Users...`) and the run fails with "command not found"
+  // (VERIFIED, Phase 2).
+  const binary = path.join(makeTempDir(), process.platform === "win32" ? "agy.exe" : "agy");
+  const resolved = resolveAgyCommand({ AGY_BINARY: binary });
+
+  assert.equal(resolved.command, binary);
+  assert.deepEqual(resolved.prefixArgs, []);
+  assert.equal(resolved.shell, false);
+});
+
+test("resolveAgyCommand resolves a bare name found on PATH to an absolute path without a shell", () => {
+  // Why: this is the production path (AGY_BINARY unset). Resolving it here keeps the headless
+  // spawn at shell:false, which is what protects prompt text on Windows, and avoids Node's
+  // DEP0190 shell-with-args deprecation.
+  const binDir = makeTempDir();
+  const expected = path.join(binDir, process.platform === "win32" ? "agy.exe" : "agy");
+  if (process.platform === "win32") {
+    fs.writeFileSync(expected, "");
+  } else {
+    writeExecutable(expected, "#!/bin/sh\nexit 0\n");
+  }
+
+  const resolved = resolveAgyCommand(pathOnlyEnv(binDir));
+
+  assert.ok(path.isAbsolute(resolved.command), `expected an absolute path, got ${resolved.command}`);
+  assert.ok(samePath(resolved.command, expected), `${resolved.command} !== ${expected}`);
+  assert.deepEqual(resolved.prefixArgs, []);
+  assert.equal(resolved.shell, false);
+});
+
+test("resolveAgyCommand keeps the shell for a bare name that only resolves to a .cmd shim", {
+  skip: process.platform === "win32" ? false : "win32-only: .cmd shims do not exist on POSIX"
+}, () => {
+  // Why: Node >= 18.20.2 refuses to spawn a .cmd/.bat with shell:false (EINVAL), so a user whose
+  // agy is a shim (npm-installed wrappers are) can only be launched through a shell. Dropping
+  // this row would make every run fail with EINVAL on those machines.
+  const binDir = makeTempDir();
+  fs.writeFileSync(path.join(binDir, "agy.cmd"), "@echo off\r\n");
+
+  const resolved = resolveAgyCommand(pathOnlyEnv(binDir));
+
+  assert.equal(resolved.shell, true);
+  assert.deepEqual(resolved.prefixArgs, []);
+  assert.match(resolved.command, /agy/i);
+});
+
+test("resolveAgyCommand leaves the shell decision to the caller when the bare name is not found", () => {
+  // Why: `shell: null` means "keep the call site's own default". A not-found agy must still
+  // reach `check` as a plain ENOENT ("agy not found") instead of being rewritten into some other
+  // command, and the headless spawn must not be pushed behind a shell as a side effect.
+  const resolved = resolveAgyCommand(pathOnlyEnv(makeTempDir()));
+
+  assert.equal(resolved.command, "agy");
+  assert.deepEqual(resolved.prefixArgs, []);
+  assert.equal(resolved.shell, null);
 });
 
 test("getAgyAvailability reports available with fake agy on PATH", () => {
@@ -97,9 +225,12 @@ test("runHeadlessAgent captures stdout and conversation id from fake agy", async
 });
 
 test("read-only runs pass --mode plan --sandbox and never --dangerously-skip-permissions", async () => {
-  // Why: headless runs have no user to click Approve. Plan mode is the only real write boundary
-  // (--sandbox is a no-op on Windows), so a read-only run that also carries
-  // --dangerously-skip-permissions is a review with write access.
+  // Why: headless runs have no user to click Approve. `--mode plan` is a model-level instruction,
+  // not a boundary — VERIFIED, a plan-mode run created a file on this machine — and `--sandbox`
+  // only restricts the terminal and is a no-op on Windows. The flags are still the first line of
+  // defence and must never be traded for `--dangerously-skip-permissions`, which auto-approves
+  // every tool call; the read-only preamble and the bridge's post-run change detection are what
+  // mitigate the rest.
   const { env } = fakeAgy();
   const cwd = makeTempDir();
 
@@ -117,6 +248,37 @@ test("read-only runs pass --mode plan --sandbox and never --dangerously-skip-per
   assert.match(promptOf(result.args), READ_ONLY_SUFFIX);
 });
 
+test("the read-only preamble spells out the no-write rule", () => {
+  // Why: this string is the only thing that made agy refuse to write in the contract probe
+  // (2/2 samples BLOCKED without touching the repo). Softening it to something polite would
+  // leave read-only runs with no mitigation at all, and every other test here would still pass
+  // because they only check where the preamble sits, not what it says.
+  assert.ok(READ_ONLY_PREAMBLE.startsWith("READ-ONLY RUN."), READ_ONLY_PREAMBLE);
+  assert.match(READ_ONLY_PREAMBLE, /must not create, modify, or delete any file/);
+  assert.match(READ_ONLY_PREAMBLE, /must not run commands that change repository state/);
+  assert.match(READ_ONLY_PREAMBLE, /describe the change instead of making it/);
+  assert.match(DIRECT_ANSWER_SUFFIX, READ_ONLY_SUFFIX);
+});
+
+test("read-only runs frame the prompt with the read-only preamble and the direct-answer suffix", async () => {
+  // Why: agy does not enforce read-only (VERIFIED: `--mode plan --sandbox` still called
+  // write_to_file and created a file). The preamble is the mitigation that held, so a read-only
+  // run whose prompt is not framed by it is a review with write access in practice.
+  const { env } = fakeAgy();
+  const cwd = makeTempDir();
+
+  const result = await runHeadlessAgent(cwd, {
+    prompt: "AUDIT-THE-THING",
+    env,
+    readOnly: true
+  });
+
+  const prompt = promptOf(result.args);
+  assertReadOnlyFraming(prompt, "read-only run");
+  // The caller's own task text still has to survive the framing.
+  assert.match(prompt, /AUDIT-THE-THING/);
+});
+
 test("write runs pass --dangerously-skip-permissions and drop plan mode", async () => {
   // Why: --write is the only thing that may unlock edits. If plan mode leaked into a write run
   // the delegate would silently produce plan artifacts instead of changes.
@@ -132,6 +294,25 @@ test("write runs pass --dangerously-skip-permissions and drop plan mode", async 
   assert.ok(result.args.includes("--dangerously-skip-permissions"), result.args.join(" "));
   assert.ok(!result.args.includes("--mode"), result.args.join(" "));
   assert.doesNotMatch(promptOf(result.args), READ_ONLY_SUFFIX);
+});
+
+test("write runs carry neither the read-only preamble nor the direct-answer suffix", async () => {
+  // Why: /agy:delegate --write is asked to change the repository. Telling it "you must not
+  // create, modify, or delete any file" in the same prompt makes the model refuse the task, and
+  // the direct-answer suffix would ban the plan it may legitimately need to write.
+  const { env } = fakeAgy();
+  const cwd = makeTempDir();
+
+  const result = await runHeadlessAgent(cwd, {
+    prompt: "MAKE-THE-CHANGE",
+    env,
+    write: true
+  });
+
+  const prompt = promptOf(result.args);
+  assert.equal(prompt.trim(), "MAKE-THE-CHANGE");
+  assert.ok(!prompt.includes(READ_ONLY_PREAMBLE), prompt);
+  assert.ok(!prompt.includes(DIRECT_ANSWER_SUFFIX), prompt);
 });
 
 test("runs never pass legacy flags that agy would reject with exit 2", async () => {
@@ -294,7 +475,9 @@ test("runHeadlessAgent reports agentPid from the spawned child", async () => {
 });
 
 test("runTransfer starts a read-only conversation and returns an agy resume command", async () => {
-  const { env } = fakeAgy();
+  const { binDir } = fakeAgy();
+  const fakeAgyLog = path.join(makeTempDir(), "fake-agy.log");
+  const env = buildEnv(binDir, { FAKE_AGY_LOG: fakeAgyLog });
   const cwd = makeTempDir();
   const sourcePath = path.join(makeTempDir(), "sess.jsonl");
   fs.writeFileSync(
@@ -312,6 +495,14 @@ test("runTransfer starts a read-only conversation and returns an agy resume comm
   assert.ok(result.threadId);
   assert.equal(result.resumeCommand, `agy --conversation ${result.threadId}`);
   assert.match(result.summary, /Loaded the transcript/);
+
+  // Why: /agy:import loads context, it does not authorise edits. The transcript it ships can
+  // contain "now change X" instructions from the Claude session, so the read-only framing is the
+  // only thing standing between an import and agy acting on someone else's old plan.
+  const argv = lastFakeAgyArgv(fakeAgyLog);
+  assert.equal(valueOf(argv, "--mode"), "plan");
+  assert.ok(!argv.includes("--dangerously-skip-permissions"), argv.join(" "));
+  assertReadOnlyFraming(promptOf(argv), "transfer");
 });
 
 test("parseStructuredOutput extracts fenced JSON", () => {

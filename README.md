@@ -132,15 +132,29 @@ Write policy layering:
 
 | Layer | Default |
 | --- | --- |
-| Bridge `run` CLI | **Read-only** (`--mode plan` + `--sandbox`) unless you pass `--write` |
+| Bridge `run` CLI | **Read-only (best-effort)** (`--mode plan` + `--sandbox`) unless you pass `--write` |
 | Delegate agent / skill | Adds `--write` by policy (write-capable delegate) unless the user asks for read-only |
 
-- Direct `node …/agy-bridge.mjs run "…"` is therefore read-only unless `--write` is passed.
-- `--write` maps to `agy --dangerously-skip-permissions`. Headless runs have no approver, so the mode/sandbox flags are the safety boundary, not the prompt.
+- Direct `node …/agy-bridge.mjs run "…"` is therefore read-only (best-effort) unless `--write` is passed.
+- `--write` maps to `agy --dangerously-skip-permissions`. `agy` cannot hard-enforce read-only per invocation: headless runs have no approver, and the mode/sandbox flags plus the bridge's READ-ONLY prompt preamble are best-effort, not a hard boundary. The bridge also runs post-run change detection and prints `Warning: this read-only run modified files:` if a read-only run touched the working tree anyway — it never reverts the change. Users who need a hard guarantee should add `permissions.deny` rules (e.g. `write_file(*)`) in `~/.gemini/antigravity-cli/settings.json`, which apply to all of their agy sessions.
 - `--resume` / `--resume-last` continues the last stored Antigravity conversation id via `agy --conversation <id>`.
 - Prefer bridge `--background` for long work so runs record both `bridgePid` (Node worker) and `agentPid` (agy child).
 - `/agy:stop` terminates **both** process trees when present (agent then bridge/worker).
 - If you do not pass `--model` or `--effort`, agy chooses its own defaults.
+
+#### Multimodal via delegate
+
+`/agy:delegate` is write-capable by default, so no extra flag is needed to read or generate media files — just reference the file path (or ask for an image to be generated) in the task text:
+
+```text
+/agy:delegate describe what is shown in ./screenshots/dashboard.png
+/agy:delegate summarize the contents of ./docs/spec.pdf
+/agy:delegate transcribe the audio in ./recordings/call.wav
+/agy:delegate describe what happens in ./clips/demo.mp4
+/agy:delegate generate_image a flat-style icon of a green checkmark and save it to ./assets/check.png
+```
+
+Audio and video understanding require the default Gemini model — leave `--model` unset for these tasks. Image and PDF reading, and image generation via `generate_image`, work with the default model as well.
 
 ### `/agy:import`
 
@@ -207,13 +221,15 @@ This plugin is a port of xAI's [grok-build-plugin-cc](https://github.com/xai-org
 - `/agy:import` is a transcript **transfer**, not a session import. `agy` cannot ingest a Claude session file, so the bridge sends a digest of the visible conversation into a new conversation. Tool outputs are not replayed.
 - The conversation id is known only after a run completes. `agy` has no way to pre-assign an id, so `/agy:runs` cannot show a conversation id while a run is active; the id and the resume hint appear once it finishes.
 - Read-only runs (review, critique, delegate without `--write`) use `--mode plan --sandbox`. Write runs (`--write`) use `--dangerously-skip-permissions`.
+- Read-only is best-effort, not hard-enforced. `agy` has no per-invocation read-only guarantee: the bridge combines `--mode plan --sandbox` with a READ-ONLY prompt preamble and post-run change detection (a `git status` snapshot before and after the run). If a read-only run modifies the working tree anyway, the bridge prints `Warning: this read-only run modified files:` and lists the paths; it never reverts them. For a hard guarantee, add `permissions.deny` rules in `~/.gemini/antigravity-cli/settings.json`.
+- Task text beginning with `/` may be interpreted by `agy` as a slash command rather than plain prompt text (for example in `/agy:delegate`). The bridge does not pass `--disable-slash-commands`; avoid starting delegate task text with `/` if you want it treated literally.
 - `AGY_PRINT_TIMEOUT` controls the `--print-timeout` passed to every run (default `30m`; the CLI default of 5 minutes is too short for large reviews).
 - Every run uses `--output-format json` so the conversation id can be captured; plain-text results are rendered from the envelope's `response`.
 - Every run also passes `--add-dir <workspace>`. Headless `agy` has no active workspace from the process `cwd` alone, so without this flag it cannot see the repo being reviewed, critiqued, or delegated into.
 - A failed run exits `1` with an `ERROR` envelope on stdout; the bridge reports the envelope's `error` string as the run's error message.
 - Resuming an unknown conversation id is reported as a failure. `agy` itself does not error on an unknown `--conversation <id>` — it silently starts a new conversation — so the bridge compares the returned conversation id against the requested one and reports a mismatch instead of adopting the new id.
 
-Note: `--sandbox` is accepted but is a no-op on Windows; `--mode plan` is the real read-only boundary for read-only runs.
+Note: `--sandbox` is accepted but is a no-op on Windows. `agy` does not hard-enforce read-only for any invocation on any platform; `--mode plan` makes writes unlikely but not impossible, so treat it as a strong default, not a guarantee (see "Differences from the Grok Build plugin" above).
 
 ## Development
 

@@ -136,6 +136,22 @@ export function getWorkingTreeState(cwd) {
   };
 }
 
+/**
+ * One porcelain line per changed path, sorted, for post-run change detection: agy cannot
+ * hard-enforce read-only, so the bridge compares a snapshot taken before a read-only run with
+ * one taken after it. Returns null when cwd is not a Git repository (nothing to compare).
+ */
+export function collectWorkingTreeSnapshot(cwd) {
+  const result = git(cwd, ["status", "--porcelain", "--untracked-files=all"]);
+  if (result.error || result.status !== 0) {
+    return null;
+  }
+  return result.stdout
+    .split(/\r?\n/)
+    .filter((line) => line.trim())
+    .sort();
+}
+
 export function resolveReviewTarget(cwd, options = {}) {
   ensureGitRepository(cwd);
 

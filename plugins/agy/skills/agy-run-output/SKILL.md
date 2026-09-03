@@ -20,3 +20,4 @@ When the helper returns Antigravity output:
 - If the helper reports malformed output or a failed Antigravity run, include the most actionable stderr lines and stop there instead of guessing.
 - If the helper reports that setup or authentication is required, direct the user to `/agy:check` and do not improvise alternate auth flows.
 - If the helper reports `Conversation <id> was not found`, tell the user the previous Antigravity conversation is gone and suggest `--fresh`.
+- If the helper output starts with `Warning: this read-only run modified files:`, show that warning to the user first and suggest `git diff` / `git status` before trusting the review.

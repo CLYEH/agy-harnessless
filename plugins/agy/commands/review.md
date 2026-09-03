@@ -5,7 +5,7 @@ disable-model-invocation: true
 allowed-tools: Read, Glob, Grep, Bash(node:*), Bash(git:*), AskUserQuestion
 ---
 
-Run an Antigravity review through the plugin bridge (read-only: `--mode plan --sandbox`, plus `--add-dir <workspace>`).
+Run an Antigravity review through the plugin bridge (read-only, best-effort: `--mode plan --sandbox` plus a READ-ONLY prompt preamble and post-run change detection, plus `--add-dir <workspace>`; agy cannot hard-enforce read-only per invocation).
 
 Raw slash-command arguments:
 `$ARGUMENTS`

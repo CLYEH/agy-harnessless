@@ -3,9 +3,11 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 
 import { makeTempDir } from "./helpers.mjs";
 import {
+  STALE_LOCK_MS,
   loadState,
   resolveJobFile,
   resolveJobLogFile,
@@ -162,5 +164,153 @@ test("loadState returns default state when the file is missing", () => {
     assert.equal(state.version, 1);
     assert.deepEqual(state.jobs, []);
     assert.deepEqual(state.config, {});
+  });
+});
+
+// --- state lock recovery -------------------------------------------------------------------
+//
+// PORT-MAP "State lock (orchestrator decision, Phase 4)". The upstream lock is a bare
+// `open(wx)` with no owner and no expiry, so any writer that dies while holding it poisons the
+// workspace forever: every later bridge command in that state dir fails with "Timed out
+// acquiring state lock" until a human deletes the file. That is exactly what `/agy:stop` does
+// on Windows — it kills the run-worker while the worker holds the lock. The lock therefore has
+// to record who owns it and since when, and a writer that finds an abandoned lock has to break
+// it. These tests pin both halves: an abandoned lock is broken, a lock a live writer is
+// actually holding is not.
+
+function lockFilePath(workspace) {
+  return path.join(resolveStateDir(workspace), "state.json.lock");
+}
+
+function seedStateDir(workspace) {
+  fs.mkdirSync(path.join(resolveStateDir(workspace), "jobs"), { recursive: true });
+}
+
+function writeLockFile(workspace, contents) {
+  const lockPath = lockFilePath(workspace);
+  fs.writeFileSync(lockPath, contents, "utf8");
+  return lockPath;
+}
+
+function exitedPid() {
+  // A pid that is guaranteed to be gone: the child has already been reaped by spawnSync. This
+  // is the shape of the real defect — /agy:stop kills the worker, the worker's pid stays in the
+  // lock file.
+  const dead = spawnSync(process.execPath, ["-e", "process.exit(0)"], { encoding: "utf8" });
+  assert.equal(dead.status, 0, dead.stderr);
+  assert.ok(dead.pid, "spawnSync must report the pid of the exited child");
+  return dead.pid;
+}
+
+function saveOneJob(workspace, jobId) {
+  return saveState(workspace, {
+    version: 1,
+    config: {},
+    jobs: [{ id: jobId, status: "completed", updatedAt: new Date().toISOString() }]
+  });
+}
+
+test("a state lock left by a dead writer is broken and the write goes through", () => {
+  // Why: /agy:stop kills the run-worker mid-write. If its lock survives, the workspace is
+  // permanently unusable — no later run, review or stop in that repository can record anything.
+  withTempPluginData(() => {
+    const workspace = makeTempDir();
+    seedStateDir(workspace);
+    const lockPath = writeLockFile(
+      workspace,
+      JSON.stringify({ pid: exitedPid(), createdAt: new Date().toISOString() })
+    );
+
+    saveOneJob(workspace, "job-after-dead-lock");
+
+    assert.equal(fs.existsSync(lockPath), false, "the stale lock must be gone after the write");
+    assert.deepEqual(
+      loadState(workspace).jobs.map((job) => job.id),
+      ["job-after-dead-lock"]
+    );
+  });
+});
+
+test("a state lock older than STALE_LOCK_MS is broken even when its owner is alive", () => {
+  // Why: pids are recycled, and on Windows a pid probe can report a live process that has
+  // nothing to do with the bridge. Age is the second, independent escape hatch — without it a
+  // recycled pid would deadlock the workspace exactly like the dead-pid case.
+  withTempPluginData(() => {
+    const workspace = makeTempDir();
+    seedStateDir(workspace);
+    const lockPath = writeLockFile(
+      workspace,
+      JSON.stringify({
+        pid: process.pid,
+        createdAt: new Date(Date.now() - STALE_LOCK_MS - 5000).toISOString()
+      })
+    );
+
+    saveOneJob(workspace, "job-after-expired-lock");
+
+    assert.equal(fs.existsSync(lockPath), false, "the expired lock must be gone after the write");
+    assert.deepEqual(
+      loadState(workspace).jobs.map((job) => job.id),
+      ["job-after-expired-lock"]
+    );
+  });
+});
+
+test("a fresh state lock held by a live writer still blocks and times out", () => {
+  // Why: this is the reason the lock exists at all. Stale recovery must not degrade into "break
+  // any lock you find" — two live writers (a foreground command and a background run-worker)
+  // would then interleave their read-modify-write of state.json and lose a job record.
+  withTempPluginData(() => {
+    const workspace = makeTempDir();
+    seedStateDir(workspace);
+    const lockPath = writeLockFile(
+      workspace,
+      JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() })
+    );
+
+    assert.throws(
+      () => saveOneJob(workspace, "job-that-must-not-land"),
+      /Timed out acquiring state lock/
+    );
+    assert.equal(fs.existsSync(lockPath), true, "a live writer's lock must survive the attempt");
+    assert.deepEqual(loadState(workspace).jobs, []);
+  });
+});
+
+test("a state lock with unreadable contents is broken once it is older than STALE_LOCK_MS", () => {
+  // Why: the lock file is created and then written, so a competitor can legitimately read it
+  // empty, and a crash can leave it truncated. Neither may be trusted forever, so age (mtime)
+  // decides. Anything else either deadlocks the workspace or breaks a lock being taken right now.
+  withTempPluginData(() => {
+    const workspace = makeTempDir();
+    seedStateDir(workspace);
+    const lockPath = writeLockFile(workspace, "");
+    const oldSeconds = (Date.now() - STALE_LOCK_MS - 5000) / 1000;
+    fs.utimesSync(lockPath, oldSeconds, oldSeconds);
+
+    saveOneJob(workspace, "job-after-corrupt-lock");
+
+    assert.equal(fs.existsSync(lockPath), false, "the corrupt stale lock must be gone");
+    assert.deepEqual(
+      loadState(workspace).jobs.map((job) => job.id),
+      ["job-after-corrupt-lock"]
+    );
+  });
+});
+
+test("a state lock with unreadable contents and a fresh mtime still blocks", () => {
+  // Why: an empty lock file is what another process's in-progress acquire looks like from the
+  // outside (open(wx) then write is two syscalls). Treating "unreadable" as "stale" on its own
+  // would hand the lock to two writers at once, which is the corruption the lock exists to stop.
+  withTempPluginData(() => {
+    const workspace = makeTempDir();
+    seedStateDir(workspace);
+    const lockPath = writeLockFile(workspace, "");
+
+    assert.throws(
+      () => saveOneJob(workspace, "job-that-must-not-land"),
+      /Timed out acquiring state lock/
+    );
+    assert.equal(fs.existsSync(lockPath), true);
   });
 });

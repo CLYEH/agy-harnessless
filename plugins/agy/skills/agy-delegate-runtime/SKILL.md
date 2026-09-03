@@ -18,7 +18,8 @@ Execution rules:
 - Use `run` for every delegate request, including diagnosis, planning, research, and explicit fix requests.
 - Leave `--effort` unset unless the user explicitly requests a specific effort.
 - Leave model unset by default. Add `--model` only when the user explicitly asks for one.
-- Default to a write-capable Antigravity run by adding `--write` unless the user explicitly asks for read-only behavior or only wants review, diagnosis, or research without edits. The bridge maps `--write` to `agy --dangerously-skip-permissions`; without it the run is read-only (`agy --mode plan --sandbox`).
+- When the task involves media files (images, PDF, audio, video) or image generation, do not add `--model`; the default Gemini model is required for multimodal input.
+- Default to a write-capable Antigravity run by adding `--write` unless the user explicitly asks for read-only behavior or only wants review, diagnosis, or research without edits. The bridge maps `--write` to `agy --dangerously-skip-permissions`; without it the run is read-only, best-effort only (`agy --mode plan --sandbox` plus a READ-ONLY prompt preamble and post-run change detection) since agy cannot hard-enforce read-only per invocation.
 
 Command selection:
 - Use exactly one `run` invocation per delegate handoff.

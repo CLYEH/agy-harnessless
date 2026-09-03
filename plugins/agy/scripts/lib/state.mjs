@@ -14,6 +14,8 @@ const JOBS_DIR_NAME = "jobs";
 const MAX_JOBS = 50;
 const LOCK_MAX_ATTEMPTS = 100;
 const LOCK_RETRY_MS = 20;
+/** A lock older than this is broken even when its owner pid still looks alive. */
+export const STALE_LOCK_MS = 10000;
 
 function nowIso() {
   return new Date().toISOString();
@@ -86,6 +88,64 @@ function writeFileAtomic(filePath, content) {
   fs.renameSync(tempPath, filePath);
 }
 
+/** Liveness probe for the pid recorded in a lock file. EPERM/EACCES means alive. */
+function lockOwnerIsAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (error?.code === "ESRCH") {
+      return false;
+    }
+    return true;
+  }
+}
+
+/**
+ * A lock is stale when the process that took it is gone, or when it is older than
+ * STALE_LOCK_MS. Lock contents that cannot be read or parsed (a crash between open and
+ * write) fall back to the file mtime, so such a lock only ages out.
+ */
+export function isLockStale(lockPath, now = Date.now()) {
+  let record = null;
+  try {
+    record = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      // Already gone: nothing to wait for.
+      return true;
+    }
+    record = null;
+  }
+
+  const pid = Number(record?.pid);
+  if (Number.isInteger(pid) && pid > 0 && !lockOwnerIsAlive(pid)) {
+    return true;
+  }
+
+  let createdAtMs = record?.createdAt ? Date.parse(record.createdAt) : Number.NaN;
+  if (!Number.isFinite(createdAtMs)) {
+    try {
+      createdAtMs = fs.statSync(lockPath).mtimeMs;
+    } catch (error) {
+      return error?.code === "ENOENT";
+    }
+  }
+
+  return Number.isFinite(createdAtMs) && now - createdAtMs > STALE_LOCK_MS;
+}
+
+function removeStaleLock(lockPath) {
+  try {
+    fs.unlinkSync(lockPath);
+    return true;
+  } catch (error) {
+    // Someone else broke it first; anything else (a Windows sharing violation) means the
+    // lock is still there, so fall back to the normal wait.
+    return error?.code === "ENOENT";
+  }
+}
+
 export function withStateLock(cwd, fn) {
   ensureStateDir(cwd);
   const lockPath = path.join(resolveStateDir(cwd), LOCK_FILE_NAME);
@@ -96,10 +156,24 @@ export function withStateLock(cwd, fn) {
       fd = fs.openSync(lockPath, "wx");
     } catch (error) {
       if (error?.code === "EEXIST") {
+        // Stale-lock recovery. `/agy:stop` kills the run-worker while it is recording its
+        // terminal status under this lock; without recovery the leftover file makes every
+        // later bridge command in this workspace fail with "Timed out acquiring state lock".
+        // A broken lock is retried immediately, a live one keeps the upstream wait.
+        if (isLockStale(lockPath) && removeStaleLock(lockPath)) {
+          continue;
+        }
         sleepMs(LOCK_RETRY_MS);
         continue;
       }
       throw error;
+    }
+
+    try {
+      // Owner identity for the staleness probe above. Best effort: the lock itself is the
+      // exclusive `wx` create, not the contents.
+      fs.writeSync(fd, JSON.stringify({ pid: process.pid, createdAt: nowIso() }));
+    } catch {
     }
 
     try {
