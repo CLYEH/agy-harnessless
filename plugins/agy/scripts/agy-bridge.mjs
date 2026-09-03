@@ -18,6 +18,7 @@ import {
 import {
   buildReviewPrompt,
   DEFAULT_CONTINUE_PROMPT,
+  findBinaryOnPath,
   getAgyAuthStatus,
   getAgyAvailability,
   parseStructuredOutput,
@@ -44,6 +45,7 @@ import {
   generateJobId,
   listJobs,
   patchJobIfActive,
+  resolveStateDir,
   upsertJob,
   writeJobFile
 } from "./lib/state.mjs";
@@ -182,10 +184,20 @@ function firstMeaningfulLine(text, fallback) {
 }
 
 async function buildCheckReport(cwd, actionsTaken = []) {
-  // Probe the node we are already running under, not the bare name through a win32 shell:
-  // the shell path concatenates the argv and makes Node print a DEP0190 warning on every
-  // `/agy:check`, and process.execPath is the executable that actually runs the bridge.
-  const nodeStatus = binaryAvailable(process.execPath, ["--version"], { cwd, shell: false });
+  // Two node facts, neither of which needs a shell (a shell would concatenate the argv and make
+  // Node print a DEP0190 warning on every `/agy:check`). The version comes from the executable
+  // that actually runs the bridge, and the PATH search answers the question the version cannot:
+  // hooks.json launches the session hooks as a bare `node`, so a node that is not on PATH breaks
+  // the plugin even though the bridge itself runs fine.
+  const nodeVersion = binaryAvailable(process.execPath, ["--version"], { cwd, shell: false });
+  const nodeOnPath = findBinaryOnPath("node", process.env, process.platform);
+  const nodeStatus = {
+    ...nodeVersion,
+    onPath: Boolean(nodeOnPath),
+    detail: nodeOnPath
+      ? `${nodeVersion.detail} (on PATH)`
+      : `${nodeVersion.detail} (WARNING: 'node' not found on PATH; hooks will fail)`
+  };
   const agyStatus = getAgyAvailability(cwd);
   const authStatus = getAgyAuthStatus(cwd);
 
@@ -201,7 +213,7 @@ async function buildCheckReport(cwd, actionsTaken = []) {
   }
 
   return {
-    ready: nodeStatus.available && agyStatus.available && authStatus.loggedIn,
+    ready: nodeStatus.available && nodeStatus.onPath && agyStatus.available && authStatus.loggedIn,
     node: nodeStatus,
     agy: agyStatus,
     auth: authStatus,
@@ -312,11 +324,38 @@ function porcelainPath(line) {
   return arrow === -1 ? body : body.slice(arrow + 4).trim();
 }
 
+function canonicalPath(target) {
+  try {
+    // Windows reaches the same directory through an 8.3 short path and a long one.
+    return fs.realpathSync.native(target);
+  } catch {
+    // A deleted path cannot be resolved; comparing the absolute form is still right.
+    return path.resolve(target);
+  }
+}
+
+function isInsideDirectory(parent, candidate) {
+  const relative = path.relative(canonicalPath(parent), canonicalPath(candidate));
+  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+/**
+ * The plugin writes its own run state (state file, job JSON, run logs) while the run is in
+ * flight. With CLAUDE_PLUGIN_DATA pointing inside the workspace those writes show up in
+ * `git status`, and attributing them to the run would be a false accusation. Null when the
+ * state directory lies outside the workspace, which is the default layout.
+ */
+function stateDirInsideWorkspace(cwd) {
+  const stateDir = resolveStateDir(cwd);
+  return isInsideDirectory(cwd, stateDir) ? stateDir : null;
+}
+
 /**
  * Paths whose `git status --porcelain` line appeared, disappeared or changed across a read-only
- * run. Null when either snapshot is missing (no Git repository): nothing to compare.
+ * run. Null when either snapshot is missing (no Git repository): nothing to compare. `cwd` is
+ * the directory both snapshots were taken in, which is what the porcelain paths are relative to.
  */
-function diffWorkingTreeSnapshots(before, after) {
+function diffWorkingTreeSnapshots(before, after, cwd) {
   if (!before || !after) {
     return null;
   }
@@ -334,7 +373,11 @@ function diffWorkingTreeSnapshots(before, after) {
       changed.add(porcelainPath(line));
     }
   }
-  const paths = [...changed].filter(Boolean).sort();
+  const stateDir = stateDirInsideWorkspace(cwd);
+  const paths = [...changed]
+    .filter(Boolean)
+    .filter((changedPath) => !stateDir || !isInsideDirectory(stateDir, path.resolve(cwd, changedPath)))
+    .sort();
   return paths.length > 0 ? paths : null;
 }
 
@@ -350,6 +393,9 @@ function applyUnexpectedChanges(execution, changedPaths) {
 
   const warning = [
     "Warning: this read-only run modified files:",
+    // Detection compares the whole working tree, so a concurrent editor, watcher or second
+    // delegate lands in this list too. Point the user at the diff instead of at a verdict.
+    "Something else may have written them during the run; check git diff before trusting the result.",
     ...changedPaths.map((changedPath) => `- ${changedPath}`),
     "",
     ""
@@ -410,7 +456,8 @@ async function executeReviewRun(request) {
   });
   const unexpectedChanges = diffWorkingTreeSnapshots(
     snapshotBefore,
-    collectWorkingTreeSnapshot(context.repoRoot)
+    collectWorkingTreeSnapshot(context.repoRoot),
+    context.repoRoot
   );
 
   if (structured) {
@@ -549,7 +596,7 @@ async function executeTaskRun(request) {
   });
   const unexpectedChanges = write
     ? null
-    : diffWorkingTreeSnapshots(snapshotBefore, collectWorkingTreeSnapshot(workspaceRoot));
+    : diffWorkingTreeSnapshots(snapshotBefore, collectWorkingTreeSnapshot(workspaceRoot), workspaceRoot);
 
   const rawOutput = typeof result.finalMessage === "string" ? result.finalMessage : "";
   const failureMessage = result.status === 0 ? "" : result.stderr || "";
@@ -683,7 +730,7 @@ async function executeTransfer(cwd, options = {}) {
   const snapshotBefore = collectWorkingTreeSnapshot(cwd);
   const result = await runTransfer(cwd, { sourcePath });
   // The transfer is read-only, and read-only is not enforced by agy.
-  const unexpectedChanges = diffWorkingTreeSnapshots(snapshotBefore, collectWorkingTreeSnapshot(cwd));
+  const unexpectedChanges = diffWorkingTreeSnapshots(snapshotBefore, collectWorkingTreeSnapshot(cwd), cwd);
   const payload = {
     threadId: result.threadId,
     resumeCommand: result.resumeCommand ?? (result.threadId ? `agy --conversation ${result.threadId}` : null),
@@ -693,11 +740,12 @@ async function executeTransfer(cwd, options = {}) {
     stdout: result.stdout
   };
 
+  // No summary field: a transfer is not a tracked job, so nothing consumes one. The agy summary
+  // paragraph the user sees lives in payload.summary and in the rendered output.
   return applyUnexpectedChanges(
     {
       payload,
-      rendered: renderTransferResult(payload),
-      summary: result.summary
+      rendered: renderTransferResult(payload)
     },
     unexpectedChanges
   );

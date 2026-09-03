@@ -14,8 +14,12 @@ const JOBS_DIR_NAME = "jobs";
 const MAX_JOBS = 50;
 const LOCK_MAX_ATTEMPTS = 100;
 const LOCK_RETRY_MS = 20;
-/** A lock older than this is broken even when its owner pid still looks alive. */
-export const STALE_LOCK_MS = 10000;
+/**
+ * A lock older than this is broken even when its owner pid still looks alive. Far above any
+ * real critical section (the longest is saveState pruning up to MAX_JOBS artifacts under a
+ * virus scanner), so the age rule only ever fires for a lock nobody is holding.
+ */
+export const STALE_LOCK_MS = 60000;
 
 function nowIso() {
   return new Date().toISOString();
@@ -106,7 +110,7 @@ function lockOwnerIsAlive(pid) {
  * STALE_LOCK_MS. Lock contents that cannot be read or parsed (a crash between open and
  * write) fall back to the file mtime, so such a lock only ages out.
  */
-export function isLockStale(lockPath, now = Date.now()) {
+function isLockStale(lockPath, now = Date.now()) {
   let record = null;
   try {
     record = JSON.parse(fs.readFileSync(lockPath, "utf8"));
@@ -135,14 +139,55 @@ export function isLockStale(lockPath, now = Date.now()) {
   return Number.isFinite(createdAtMs) && now - createdAtMs > STALE_LOCK_MS;
 }
 
-function removeStaleLock(lockPath) {
+/**
+ * Break a stale lock atomically. Renaming it to a unique name picks a single winner: only the
+ * process whose rename succeeds may retry immediately, and it is the renamed copy — never a
+ * lock somebody has taken since — that gets unlinked. A plain unlink would let a second waiter
+ * delete the lock a first waiter has just created, and both critical sections would then run.
+ */
+function breakStaleLock(lockPath) {
+  const brokenPath = `${lockPath}.stale-${process.pid}-${Date.now()}`;
+  try {
+    fs.renameSync(lockPath, brokenPath);
+  } catch {
+    // ENOENT means someone else broke it first; anything else (a Windows sharing violation)
+    // means the lock is still there. Either way we did not win, so fall back to waiting.
+    return false;
+  }
+  // The rename can take a lock that another process created between our staleness check and
+  // the rename (Phase 5b test-engineer reproduced this). Re-check the file we actually took;
+  // a live lock is put back and we did not win.
+  if (!isLockStale(brokenPath)) {
+    try {
+      fs.renameSync(brokenPath, lockPath);
+    } catch {
+    }
+    return false;
+  }
+  try {
+    fs.unlinkSync(brokenPath);
+  } catch {
+  }
+  return true;
+}
+
+/**
+ * Release the lock only while it is still ours: after a stale break the path can belong to
+ * another process, and unlinking it would drop that process's mutual exclusion. Reading the
+ * contents is best effort — the lock is the exclusive `wx` create, not the record — so an
+ * unreadable lock is unlinked as upstream did.
+ */
+function releaseOwnLock(lockPath) {
+  try {
+    const record = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+    if (Number(record?.pid) !== process.pid) {
+      return;
+    }
+  } catch {
+  }
   try {
     fs.unlinkSync(lockPath);
-    return true;
-  } catch (error) {
-    // Someone else broke it first; anything else (a Windows sharing violation) means the
-    // lock is still there, so fall back to the normal wait.
-    return error?.code === "ENOENT";
+  } catch {
   }
 }
 
@@ -159,8 +204,11 @@ export function withStateLock(cwd, fn) {
         // Stale-lock recovery. `/agy:stop` kills the run-worker while it is recording its
         // terminal status under this lock; without recovery the leftover file makes every
         // later bridge command in this workspace fail with "Timed out acquiring state lock".
-        // A broken lock is retried immediately, a live one keeps the upstream wait.
-        if (isLockStale(lockPath) && removeStaleLock(lockPath)) {
+        // Only the process that wins the rename retries immediately; every path that made no
+        // progress (a live lock, a lock someone else broke first, a lock that vanished under
+        // us) sleeps, so contention cannot burn LOCK_MAX_ATTEMPTS in microseconds and fail
+        // with a spurious timeout.
+        if (isLockStale(lockPath) && breakStaleLock(lockPath)) {
           continue;
         }
         sleepMs(LOCK_RETRY_MS);
@@ -183,10 +231,7 @@ export function withStateLock(cwd, fn) {
         fs.closeSync(fd);
       } catch {
       }
-      try {
-        fs.unlinkSync(lockPath);
-      } catch {
-      }
+      releaseOwnLock(lockPath);
     }
   }
 
@@ -311,6 +356,9 @@ export function claimJobTerminal(cwd, jobId, nextStatus, patch = {}) {
       agentPid: null,
       bridgePid: nextJob.bridgePid ?? null,
       errorMessage: nextJob.errorMessage,
+      // The index backs `runs`, the job file backs `show`; both must report the same
+      // read-only run that touched the working tree. Null when there was nothing to report.
+      unexpectedChanges: nextJob.unexpectedChanges ?? existing.unexpectedChanges ?? null,
       completedAt,
       logFile: nextJob.logFile ?? existing.logFile ?? null,
       sessionId: nextJob.sessionId ?? existing.sessionId,

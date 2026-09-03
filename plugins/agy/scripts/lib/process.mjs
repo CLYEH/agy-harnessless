@@ -173,10 +173,21 @@ export function terminateProcessTree(pid, options = {}) {
     // taskkill can exit 255 with "The process with PID <child> (child process of PID <pid>)
     // could not be terminated. Reason: The operation attempted is not supported." while the
     // worker, the agy child and every process that matters are already gone. The exit code
-    // alone is therefore not evidence of failure: re-check the root pid and only report the
-    // kill as failed when it survived.
-    if (rootPidIsGone(killImpl, pid)) {
-      return { attempted: true, delivered: true, method: "taskkill" };
+    // alone is therefore not evidence of failure, and teardown after `/F` is not instantaneous:
+    // poll the root pid for the same grace the POSIX branch uses and report the kill as failed
+    // only when it is still there at the end. A caller-supplied isAliveImpl drives the poll the
+    // way it drives the POSIX path; the default stays the plain ESRCH probe, because win32 has
+    // no `ps` for the zombie check.
+    const rootIsAlive = options.isAliveImpl ?? ((candidatePid) => !rootPidIsGone(killImpl, candidatePid));
+    const killDeadline = Date.now() + graceMs;
+    for (;;) {
+      if (!rootIsAlive(pid)) {
+        return { attempted: true, delivered: true, method: "taskkill" };
+      }
+      if (Date.now() >= killDeadline) {
+        break;
+      }
+      sleepMs(20);
     }
 
     throw new Error(formatCommandFailure(result));

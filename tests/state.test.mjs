@@ -3,7 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { makeTempDir } from "./helpers.mjs";
 import {
@@ -312,5 +313,216 @@ test("a state lock with unreadable contents and a fresh mtime still blocks", () 
       /Timed out acquiring state lock/
     );
     assert.equal(fs.existsSync(lockPath), true);
+  });
+});
+
+// --- concurrency ---------------------------------------------------------------------------
+
+const STATE_MODULE_URL = pathToFileURL(
+  path.join(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "..",
+    "plugins",
+    "agy",
+    "scripts",
+    "lib",
+    "state.mjs"
+  )
+).href;
+
+/**
+ * A second process that takes the same lock. It waits for a wall-clock start time so both
+ * children reach the stale lock together, then records the boundaries of its critical section.
+ */
+function spawnLockContender({ workspace, pluginDataDir, logPath, id, startAt, holdMs }) {
+  const source = [
+    'const fs = require("node:fs");',
+    "const log = process.env.CONTENDER_LOG;",
+    "const id = process.env.CONTENDER_ID;",
+    "const startAt = Number(process.env.CONTENDER_START_AT);",
+    "const holdMs = Number(process.env.CONTENDER_HOLD_MS);",
+    "import(process.env.CONTENDER_STATE_URL)",
+    "  .then(({ withStateLock }) => {",
+    "    while (Date.now() < startAt) {}",
+    "    withStateLock(process.env.CONTENDER_WORKSPACE, () => {",
+    '      fs.appendFileSync(log, "start " + id + " " + Date.now() + "\\n");',
+    "      const until = Date.now() + holdMs;",
+    "      while (Date.now() < until) {}",
+    '      fs.appendFileSync(log, "end " + id + " " + Date.now() + "\\n");',
+    "    });",
+    "  })",
+    "  .catch((error) => {",
+    '    process.stderr.write(String((error && error.stack) || error) + "\\n");',
+    "    process.exit(1);",
+    "  });"
+  ].join("\n");
+
+  return spawn(process.execPath, ["-e", source], {
+    env: {
+      ...process.env,
+      CLAUDE_PLUGIN_DATA: pluginDataDir,
+      CONTENDER_STATE_URL: STATE_MODULE_URL,
+      CONTENDER_WORKSPACE: workspace,
+      CONTENDER_LOG: logPath,
+      CONTENDER_ID: id,
+      CONTENDER_START_AT: String(startAt),
+      CONTENDER_HOLD_MS: String(holdMs)
+    },
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+}
+
+function collectChild(child) {
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (chunk) => {
+    stdout += chunk;
+  });
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk;
+  });
+  return new Promise((resolve) => {
+    child.on("close", (code) => resolve({ code, stdout, stderr }));
+  });
+}
+
+test("two processes that break the same stale lock do not run their critical sections at once", async () => {
+  // Why: this is the situation the stale-lock recovery was added for — /agy:stop leaves an
+  // abandoned lock and the next bridge command plus the run-worker both find it. If both are
+  // allowed to break it, both then read-modify-write state.json and one of them loses a job
+  // record: a terminal status silently disappears and /agy:runs shows a run that never ended.
+  // Breaking a stale lock must therefore have exactly one winner.
+  const rounds = 5;
+  for (let round = 0; round < rounds; round += 1) {
+    const pluginDataDir = makeTempDir();
+    const workspace = makeTempDir();
+    const logPath = path.join(makeTempDir(), `lock-order-${round}.log`);
+    fs.writeFileSync(logPath, "");
+
+    const previous = process.env.CLAUDE_PLUGIN_DATA;
+    process.env.CLAUDE_PLUGIN_DATA = pluginDataDir;
+    let lockPath;
+    try {
+      seedStateDir(workspace);
+      lockPath = writeLockFile(
+        workspace,
+        JSON.stringify({ pid: exitedPid(), createdAt: new Date().toISOString() })
+      );
+    } finally {
+      if (previous == null) {
+        delete process.env.CLAUDE_PLUGIN_DATA;
+      } else {
+        process.env.CLAUDE_PLUGIN_DATA = previous;
+      }
+    }
+
+    const startAt = Date.now() + 900;
+    const shared = { workspace, pluginDataDir, logPath, startAt, holdMs: 250 };
+    const results = await Promise.all(
+      [spawnLockContender({ ...shared, id: "a" }), spawnLockContender({ ...shared, id: "b" })].map(
+        collectChild
+      )
+    );
+
+    for (const [index, result] of results.entries()) {
+      assert.equal(result.code, 0, `contender ${index} failed: ${result.stderr}`);
+    }
+
+    const lines = fs.readFileSync(logPath, "utf8").trim().split(/\r?\n/).filter(Boolean);
+    const trace = lines.join(" | ");
+    assert.equal(lines.length, 4, `round ${round}: both contenders must run the critical section: ${trace}`);
+    const events = lines.map((line) => line.split(" "));
+    assert.equal(events[0][0], "start", `round ${round}: ${trace}`);
+    assert.equal(events[1][0], "end", `round ${round}: overlapping critical sections: ${trace}`);
+    assert.equal(events[1][1], events[0][1], `round ${round}: interleaved owners: ${trace}`);
+    assert.equal(events[2][0], "start", `round ${round}: ${trace}`);
+    assert.equal(events[3][0], "end", `round ${round}: ${trace}`);
+    assert.equal(events[3][1], events[2][1], `round ${round}: interleaved owners: ${trace}`);
+    assert.notEqual(events[2][1], events[0][1], `round ${round}: the same process ran twice: ${trace}`);
+    assert.equal(fs.existsSync(lockPath), false, `round ${round}: the lock must be released`);
+  }
+});
+
+test("a lock that keeps vanishing under the breaker waits instead of failing instantly", () => {
+  // Why: every path through the acquire loop that makes no progress has to sleep. When a
+  // competitor keeps winning the break (the lock is there at open(wx) time and gone again by the
+  // time this process tries to break it), a loop that retries without sleeping burns all
+  // LOCK_MAX_ATTEMPTS in microseconds and turns ordinary contention into a hard "Timed out
+  // acquiring state lock" — the failure the stale-lock recovery exists to remove. The lock is
+  // simulated at the fs layer because losing that race on purpose is otherwise a sub-millisecond
+  // window no test can hit reliably.
+  withTempPluginData(() => {
+    const workspace = makeTempDir();
+    seedStateDir(workspace);
+    const lockPath = lockFilePath(workspace);
+    const isLockPath = (candidate) =>
+      typeof candidate === "string" && path.resolve(candidate) === path.resolve(lockPath);
+    const enoent = () => {
+      const error = new Error(`ENOENT: no such file or directory, '${lockPath}'`);
+      error.code = "ENOENT";
+      return error;
+    };
+
+    const real = {
+      openSync: fs.openSync,
+      readFileSync: fs.readFileSync,
+      statSync: fs.statSync,
+      unlinkSync: fs.unlinkSync,
+      renameSync: fs.renameSync
+    };
+
+    let acquireAttempts = 0;
+    // The lock is always there when this process tries to create it...
+    fs.openSync = (target, flags, ...rest) => {
+      if (isLockPath(target) && String(flags) === "wx") {
+        acquireAttempts += 1;
+        const error = new Error(`EEXIST: file already exists, open '${lockPath}'`);
+        error.code = "EEXIST";
+        throw error;
+      }
+      return real.openSync(target, flags, ...rest);
+    };
+    // ...and always gone by the time it inspects or breaks it.
+    fs.readFileSync = (target, ...rest) => {
+      if (isLockPath(target)) {
+        throw enoent();
+      }
+      return real.readFileSync(target, ...rest);
+    };
+    fs.statSync = (target, ...rest) => {
+      if (isLockPath(target)) {
+        throw enoent();
+      }
+      return real.statSync(target, ...rest);
+    };
+    fs.unlinkSync = (target, ...rest) => {
+      if (isLockPath(target)) {
+        throw enoent();
+      }
+      return real.unlinkSync(target, ...rest);
+    };
+    fs.renameSync = (source, destination, ...rest) => {
+      if (isLockPath(source)) {
+        throw enoent();
+      }
+      return real.renameSync(source, destination, ...rest);
+    };
+
+    const started = Date.now();
+    try {
+      assert.throws(
+        () => saveOneJob(workspace, "job-that-must-not-land"),
+        /Timed out acquiring state lock/
+      );
+    } finally {
+      Object.assign(fs, real);
+    }
+    const elapsed = Date.now() - started;
+
+    assert.ok(acquireAttempts > 1, `expected repeated acquire attempts, got ${acquireAttempts}`);
+    assert.ok(
+      elapsed >= 1000,
+      `the acquire loop must sleep between attempts; it gave up after ${elapsed} ms and ${acquireAttempts} attempts`
+    );
   });
 });

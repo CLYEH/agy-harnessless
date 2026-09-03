@@ -96,6 +96,42 @@ test("terminateProcessTree reports delivered when taskkill exits 255 but the roo
   assert.equal(outcome.delivered, true);
 });
 
+test("terminateProcessTree gives a dying Windows root pid the grace period before declaring failure", () => {
+  // Why: `taskkill /T /F` returns before Windows has finished tearing the tree down, so the
+  // first liveness probe can still see the root pid. Deciding on that single probe is a race the
+  // user loses on a slow or AV-scanned machine: /agy:stop throws out of handleCancel and exits 1
+  // with no cancel report, while the run it did stop is left marked running. The POSIX branch
+  // already polls for graceMs; the win32 branch has to do the same, through the same injectable
+  // hook so both are testable.
+  let probes = 0;
+  const outcome = terminateProcessTree(1234, {
+    platform: "win32",
+    graceMs: 200,
+    runCommandImpl: taskkillExit255,
+    isAliveImpl() {
+      probes += 1;
+      return probes === 1;
+    },
+    killImpl(pid, signal) {
+      if (signal === 0) {
+        probes += 1;
+        if (probes === 1) {
+          return true;
+        }
+        const error = new Error("no such process");
+        error.code = "ESRCH";
+        throw error;
+      }
+      return true;
+    }
+  });
+
+  assert.ok(probes >= 2, `the root pid must be probed again after the first look, got ${probes}`);
+  assert.equal(outcome.attempted, true);
+  assert.equal(outcome.delivered, true);
+  assert.equal(outcome.method, "taskkill");
+});
+
 test("terminateProcessTree still fails when taskkill exits 255 and the root pid survives", () => {
   // Why: the pair with the test above is what makes the exit-255 tolerance safe. If a non-zero
   // taskkill were reported as delivered unconditionally, a run that is genuinely still alive

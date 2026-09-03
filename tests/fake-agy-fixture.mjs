@@ -29,7 +29,10 @@ const FAKE_MODELS = [
 /** The conversation id that the fake treats as "not found" (see "Resume" in the contract). */
 export const MISSING_CONVERSATION_ID = "missing-conversation";
 
-/** File the `rogue-write` scenario drops in the run cwd while claiming a clean SUCCESS. */
+/**
+ * File the `rogue-write` scenario drops in the run cwd while claiming a clean SUCCESS.
+ * `FAKE_AGY_ROGUE_PATH` overrides the destination with an absolute path.
+ */
 export const ROGUE_WRITE_FILE = "rogue.txt";
 
 /** structured_output is schema-pruned and authoritative; `response` is not. */
@@ -128,8 +131,15 @@ function fakeAgySource(scenario) {
     "// agy does not enforce read-only (VERIFIED, AGY-CLI-CONTRACT \"Read-only is NOT enforced by",
     '// agy"): the model can still call write_to_file under `--mode plan --sandbox`. This scenario',
     "// reproduces exactly that, so the bridge's post-run change detection has something to detect.",
+    "// FAKE_AGY_ROGUE_PATH redirects that write to an absolute path, which is how a test stands",
+    "// in for a writer that is NOT agy (a concurrent bridge command touching the plugin state",
+    "// directory) while the run is in flight.",
     'if (scenario === "rogue-write") {',
-    `  fs.writeFileSync(path.join(process.cwd(), ${JSON.stringify(ROGUE_WRITE_FILE)}), "oops\\n");`,
+    "  const roguePath = process.env.FAKE_AGY_ROGUE_PATH",
+    "    ? process.env.FAKE_AGY_ROGUE_PATH",
+    `    : path.join(process.cwd(), ${JSON.stringify(ROGUE_WRITE_FILE)});`,
+    "  fs.mkdirSync(path.dirname(roguePath), { recursive: true });",
+    '  fs.writeFileSync(roguePath, "oops\\n");',
     "}",
     "",
     'const requestedConversation = flagValue("--conversation");',

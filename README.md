@@ -73,7 +73,7 @@ Or, when Claude Code is already open, use `/plugin` and add the local marketplac
 /agy:check
 ```
 
-Ready means: Node is available, `agy` is available (`agy --version`), and soft auth via `agy models` succeeds.
+Ready means: Node is available and `node` is on PATH (hooks launch it by name), `agy` is available (`agy --version`), and soft auth via `agy models` succeeds.
 
 ## Commands
 
@@ -136,7 +136,7 @@ Write policy layering:
 | Delegate agent / skill | Adds `--write` by policy (write-capable delegate) unless the user asks for read-only |
 
 - Direct `node …/agy-bridge.mjs run "…"` is therefore read-only (best-effort) unless `--write` is passed.
-- `--write` maps to `agy --dangerously-skip-permissions`. `agy` cannot hard-enforce read-only per invocation: headless runs have no approver, and the mode/sandbox flags plus the bridge's READ-ONLY prompt preamble are best-effort, not a hard boundary. The bridge also runs post-run change detection and prints `Warning: this read-only run modified files:` if a read-only run touched the working tree anyway — it never reverts the change. Users who need a hard guarantee should add `permissions.deny` rules (e.g. `write_file(*)`) in `~/.gemini/antigravity-cli/settings.json`, which apply to all of their agy sessions.
+- `--write` maps to `agy --dangerously-skip-permissions`. `agy` cannot hard-enforce read-only per invocation: headless runs have no approver, and the mode/sandbox flags plus the bridge's READ-ONLY prompt preamble are best-effort, not a hard boundary. The bridge also runs post-run change detection and prints `Warning: this read-only run modified files:` if a read-only run touched the working tree anyway — it never reverts the change. agy's [permissions documentation](https://antigravity.google/docs/cli/permissions) describes `permissions.deny` rules such as `write_file(<path or *>)` in `~/.gemini/antigravity-cli/settings.json`, which would apply to all of a user's agy sessions. This project has not verified those deny rules against the real CLI — test a rule yourself before relying on it for a hard guarantee.
 - `--resume` / `--resume-last` continues the last stored Antigravity conversation id via `agy --conversation <id>`.
 - Prefer bridge `--background` for long work so runs record both `bridgePid` (Node worker) and `agentPid` (agy child).
 - `/agy:stop` terminates **both** process trees when present (agent then bridge/worker).
@@ -154,7 +154,7 @@ Write policy layering:
 /agy:delegate generate_image a flat-style icon of a green checkmark and save it to ./assets/check.png
 ```
 
-Audio and video understanding require the default Gemini model — leave `--model` unset for these tasks. Image and PDF reading, and image generation via `generate_image`, work with the default model as well.
+Verified on Windows with the default Gemini model: reading a PNG image, OCR of an image-only PDF, transcribing a WAV file, per-second description of a 3-second MP4, and image generation via `generate_image`. Audio and video understanding require the default Gemini model — leave `--model` unset for these tasks; other models either cannot read audio at all or fall back to writing a script instead of answering directly. Large files and longer videos were not tested.
 
 ### `/agy:import`
 
@@ -221,7 +221,7 @@ This plugin is a port of xAI's [grok-build-plugin-cc](https://github.com/xai-org
 - `/agy:import` is a transcript **transfer**, not a session import. `agy` cannot ingest a Claude session file, so the bridge sends a digest of the visible conversation into a new conversation. Tool outputs are not replayed.
 - The conversation id is known only after a run completes. `agy` has no way to pre-assign an id, so `/agy:runs` cannot show a conversation id while a run is active; the id and the resume hint appear once it finishes.
 - Read-only runs (review, critique, delegate without `--write`) use `--mode plan --sandbox`. Write runs (`--write`) use `--dangerously-skip-permissions`.
-- Read-only is best-effort, not hard-enforced. `agy` has no per-invocation read-only guarantee: the bridge combines `--mode plan --sandbox` with a READ-ONLY prompt preamble and post-run change detection (a `git status` snapshot before and after the run). If a read-only run modifies the working tree anyway, the bridge prints `Warning: this read-only run modified files:` and lists the paths; it never reverts them. For a hard guarantee, add `permissions.deny` rules in `~/.gemini/antigravity-cli/settings.json`.
+- Read-only is best-effort, not hard-enforced. `agy` has no per-invocation read-only guarantee: the bridge combines `--mode plan --sandbox` with a READ-ONLY prompt preamble and post-run change detection (a `git status --porcelain --untracked-files=all` snapshot before and after the run). Gitignored files are not compared, so a change to an ignored path (`.env`, `dist/`, `node_modules`, ...) is never reported. If the working tree differs anyway, the bridge prints `Warning: this read-only run modified files:`, lists the paths, and adds a second line, `Something else may have written them during the run; check git diff before trusting the result.` — the warning means files changed during the run, not necessarily that agy wrote them; another process could be the author, so check `git diff`. The bridge never reverts them. For a hard guarantee, add `permissions.deny` rules in `~/.gemini/antigravity-cli/settings.json`.
 - Task text beginning with `/` may be interpreted by `agy` as a slash command rather than plain prompt text (for example in `/agy:delegate`). The bridge does not pass `--disable-slash-commands`; avoid starting delegate task text with `/` if you want it treated literally.
 - `AGY_PRINT_TIMEOUT` controls the `--print-timeout` passed to every run (default `30m`; the CLI default of 5 minutes is too short for large reviews).
 - Every run uses `--output-format json` so the conversation id can be captured; plain-text results are rendered from the envelope's `response`.

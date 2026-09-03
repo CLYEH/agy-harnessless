@@ -449,6 +449,8 @@ test("runs and show surface the latest finished run", () => {
 // was never allowed to create. Comparing the working tree before and after the run is the only
 // feedback loop that tells a user their read-only review touched the repo.
 const CHANGE_WARNING = /Warning: this read-only run modified files:/;
+const CHANGE_WARNING_SECOND_LINE =
+  "Something else may have written them during the run; check git diff before trusting the result.";
 const MODIFIED_SUMMARY_PREFIX = "[modified files] ";
 
 function setupRogueRepo(scenario = "rogue-write") {
@@ -486,6 +488,18 @@ test("a read-only run warns about files agy wrote behind its back and records th
     result.stdout.indexOf("Warning: this read-only run modified files:") <
       result.stdout.indexOf("Handled the requested task"),
     `the warning must precede the model answer:\n${result.stdout}`
+  );
+  // Why the second line: detection compares the whole working tree, so an editor save, a watcher
+  // or a concurrent /agy:delegate --write lands in this list too. Stating only "this run modified
+  // files" would be an accusation the bridge cannot back up; the user has to be sent to `git
+  // diff` rather than to a conclusion.
+  assert.ok(
+    result.stdout.includes(CHANGE_WARNING_SECOND_LINE),
+    `the warning must qualify what it observed:\n${result.stdout}`
+  );
+  assert.ok(
+    result.stdout.indexOf(CHANGE_WARNING_SECOND_LINE) < result.stdout.indexOf("Handled the requested task"),
+    `the qualification belongs with the warning, above the answer:\n${result.stdout}`
   );
 
   withPluginData(pluginDataDir, () => {
@@ -568,6 +582,162 @@ test("a read-only review does not warn about changes that were already in the tr
 
   assert.equal(result.status, 0, result.stderr);
   assert.doesNotMatch(result.stdout, CHANGE_WARNING);
+});
+
+test("runs --json reports the same unexpectedChanges as the stored job", () => {
+  // Why: /agy:runs is the list view and the only thing an automation reads to decide whether a
+  // run can be trusted. The stored job file (what /agy:show reads) already names the files, so an
+  // index that reports null for the same run makes the two views disagree: a run whose summary is
+  // tagged "[modified files]" would look clean to anything reading the index.
+  const { repo, binDir, pluginDataDir } = setupRogueRepo();
+
+  const runResult = run("node", [SCRIPT, "run", "audit the auth boundary"], {
+    cwd: repo,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+  assert.equal(runResult.status, 0, runResult.stderr);
+
+  const listed = run("node", [SCRIPT, "runs", "--json"], {
+    cwd: repo,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+  assert.equal(listed.status, 0, listed.stderr);
+
+  const payload = JSON.parse(listed.stdout);
+  const indexed = payload.latestFinished;
+  assert.ok(indexed, `expected a finished run in ${listed.stdout}`);
+  assert.ok(
+    Array.isArray(indexed.unexpectedChanges),
+    `runs --json must carry the file list, got ${JSON.stringify(indexed.unexpectedChanges)}`
+  );
+  assert.ok(
+    indexed.unexpectedChanges.some((entry) => String(entry).includes(ROGUE_WRITE_FILE)),
+    `runs --json must name the written file: ${JSON.stringify(indexed.unexpectedChanges)}`
+  );
+
+  withPluginData(pluginDataDir, () => {
+    const stored = readStoredJobFromDisk(repo, indexed.id);
+    assert.deepEqual(
+      indexed.unexpectedChanges,
+      stored.unexpectedChanges,
+      "the index and the job file must not disagree about what the run touched"
+    );
+  });
+});
+
+test("change detection ignores the plugin's own state directory inside the workspace", () => {
+  // Why: CLAUDE_PLUGIN_DATA is host-provided and can point inside the repository. The bridge
+  // writes state.json, the job record and the run log while the run is in flight, so those files
+  // appear in `git status` during every read-only run. Blaming them on agy would make /agy:review
+  // warn about itself every single time, and a warning that always fires is a warning nobody
+  // reads when agy really does write. The fake writes into the state directory here to stand in
+  // for that self-inflicted churn (and for a second bridge command running concurrently).
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const pluginDataDir = path.join(repo, ".agy-plugin-data");
+  installFakeAgy(binDir, "rogue-write");
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "src.js"), "export const value = 1;\n");
+  run("git", ["add", "src.js"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const stateDir = withPluginData(pluginDataDir, () => resolveStateDir(repo));
+  const stateFileWrittenDuringRun = path.join(stateDir, "jobs", "concurrent-writer.json");
+
+  const result = run("node", [SCRIPT, "run", "audit the auth boundary"], {
+    cwd: repo,
+    env: pluginDataEnv(pluginDataDir, binDir, {
+      FAKE_AGY_ROGUE_PATH: stateFileWrittenDuringRun
+    })
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(
+    fs.existsSync(stateFileWrittenDuringRun),
+    true,
+    "the fixture must have written into the state directory for this test to mean anything"
+  );
+  // The file has to be visible to the detector in the first place, otherwise this test would
+  // pass even with the exclusion removed.
+  const porcelain = run("git", ["status", "--porcelain", "--untracked-files=all"], { cwd: repo });
+  assert.match(
+    porcelain.stdout.replace(/\\/g, "/"),
+    /\.agy-plugin-data\/state\/.*concurrent-writer\.json/,
+    `git must see the state file as a working-tree change: ${porcelain.stdout}`
+  );
+
+  assert.doesNotMatch(result.stdout, CHANGE_WARNING);
+  assert.doesNotMatch(result.stdout, /concurrent-writer\.json/);
+
+  withPluginData(pluginDataDir, () => {
+    const indexed = listJobs(repo)[0];
+    const stored = readStoredJobFromDisk(repo, indexed.id);
+    assert.equal(stored.unexpectedChanges ?? null, null, JSON.stringify(stored.unexpectedChanges));
+    assert.ok(
+      !String(indexed.summary ?? "").startsWith(MODIFIED_SUMMARY_PREFIX),
+      `the run must not be tagged for the plugin's own writes: ${JSON.stringify(indexed.summary)}`
+    );
+  });
+});
+
+/** A copy of `env` whose only PATH entry is `dir`, whatever case the host spells PATH in. */
+function envWithPathOnly(env, dir) {
+  const next = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (!/^path$/i.test(key)) {
+      next[key] = value;
+    }
+  }
+  next.PATH = dir;
+  return next;
+}
+
+test("check reports that node itself is reachable on PATH", () => {
+  // Why: the bridge always runs under node, so probing process.execPath can never fail — but
+  // hooks/hooks.json launches the session hooks as a bare `node`. If check only reported the
+  // version it would say "ready" on a machine where every hook silently dies, which is the one
+  // node problem /agy:check exists to catch.
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  installFakeAgy(binDir);
+
+  const result = run(process.execPath, [SCRIPT, "check", "--json"], {
+    cwd: ROOT,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  const payload = JSON.parse(result.stdout);
+  assert.ok(payload.node.detail.includes("(on PATH)"), `node detail: ${payload.node.detail}`);
+  assert.doesNotMatch(payload.node.detail, /WARNING/);
+  assert.equal(payload.ready, true);
+});
+
+test("check warns and is not ready when node is missing from PATH", () => {
+  // Why: this is the failure the version probe cannot see. The hooks (SessionStart/SessionEnd)
+  // are spawned as `node`, so without it on PATH the plugin loses its session lifecycle while
+  // every other probe still looks healthy. `ready: true` there would send the user straight into
+  // a run whose bookkeeping never fires.
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  // The fake agy is pinned to its .mjs form on purpose: the POSIX launcher is a `#!/usr/bin/env
+  // node` script, so with node off PATH the fixture itself would stop working and the test would
+  // "pass" because agy went missing rather than because node did.
+  const { scriptPath } = installFakeAgy(binDir);
+
+  const result = run(process.execPath, [SCRIPT, "check", "--json"], {
+    cwd: ROOT,
+    env: envWithPathOnly(pluginDataEnv(pluginDataDir, binDir, { AGY_BINARY: scriptPath }), binDir)
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  const payload = JSON.parse(result.stdout);
+  assert.match(payload.node.detail, /WARNING: 'node' not found on PATH/);
+  assert.equal(payload.ready, false);
+  // The rest of the report must still be healthy, otherwise this test would pass for the wrong
+  // reason (an agy that also went missing with PATH).
+  assert.equal(payload.agy.available, true, JSON.stringify(payload.agy));
+  assert.equal(payload.auth.loggedIn, true, JSON.stringify(payload.auth));
 });
 
 function processAlive(pid) {

@@ -70,8 +70,9 @@ function isExecutableFile(candidate, platform) {
  * not search PATH for a shim on win32, and letting a shell do the search makes Node emit the
  * DEP0190 deprecation warning (`shell: true` together with an args array) on every invocation.
  * On win32 each PATHEXT extension is tried before the bare name, as the command processor does.
+ * Exported because `check` needs the same search for the bare `node` that `hooks.json` launches.
  */
-function findBinaryOnPath(name, env, platform) {
+export function findBinaryOnPath(name, env = process.env, platform = process.platform) {
   if (name.includes("/") || name.includes("\\")) {
     return null;
   }
@@ -117,6 +118,8 @@ function findBinaryOnPath(name, env, platform) {
  *     executable bit on POSIX): spawn the absolute path, shell false. This is the real `agy`.
  *   - bare name found on PATH as a `.cmd`/`.bat` shim: only a shell can start those, so shell
  *     true (the shell is then cmd.exe, which keeps backslashes, not the Git Bash `SHELL`).
+ *     This row is for the fixed-argv probes (`--version`, `models`) only; `runHeadlessAgent`
+ *     refuses it, because a shell would parse the prompt.
  *   - bare name not found: unchanged upstream behavior. `shell: null` means "keep the call
  *     site's own default" — runCommand resolves shims through `SHELL` or true on win32, while
  *     the headless spawn stays shell false.
@@ -392,13 +395,25 @@ export function runHeadlessAgent(cwd, options = {}) {
 
   // A `.mjs`/`.cjs`/`.js` binary is launched as `node <script>`; anything else is spawned
   // directly. `args` and `binary` in the result stay the agy-level argv either way.
-  const { command, prefixArgs, shell } = resolveAgyCommand(options.env ?? process.env, binary);
+  const { command, prefixArgs, shell } = resolveAgyCommand(options.env ?? process.env, binary, platform);
+
+  if (shell === true) {
+    // resolveAgyCommand only asks for a shell when the binary is a `.cmd`/`.bat` shim, which
+    // nothing can start without one. Under `shell: true` Node hands the argv to the command
+    // processor as one string, so the prompt — a whole diff for review and critique, arbitrary
+    // user text for delegate — would be parsed by cmd.exe: `&`, `|`, `>`, `^`, `%VAR%` and
+    // newlines are interpreted instead of passed through. Repository content is not something
+    // to run through a shell, so a real run refuses the shim; the fixed-argv probes
+    // (`--version`, `models`) may still use it.
+    return Promise.reject(
+      new Error("AGY_BINARY must point at the real agy executable, not a .cmd/.bat shim")
+    );
+  }
 
   return new Promise((resolve, reject) => {
-    // shell: false unless resolveAgyCommand found a `.cmd`/`.bat` shim, which no
-    // platform can start without one. Prompts carry quotes, `$`, backticks, `%`
-    // and newlines, and the real agy is an executable everywhere, so the shell
-    // is never in the path of a real run.
+    // shell: false always — see the refusal above. Prompts carry quotes, `$`,
+    // backticks, `%` and newlines, and the real agy is an executable everywhere,
+    // so the shell is never in the path of a real run.
     const child = spawn(command, [...prefixArgs, ...args], {
       cwd: resolvedCwd,
       env: options.env ?? process.env,

@@ -128,19 +128,19 @@ test("resolveAgyCommand spawns an absolute AGY_BINARY directly without a shell",
   assert.equal(resolved.shell, false);
 });
 
+// The `platform` parameter exists so these rows run on every runner (docs/PORT-MAP.md
+// "resolveAgyCommand"). Without it the win32 rows are dead code on ubuntu/macos and the POSIX
+// row is dead code here, which is exactly how a platform-specific regression ships green.
+
 test("resolveAgyCommand resolves a bare name found on PATH to an absolute path without a shell", () => {
   // Why: this is the production path (AGY_BINARY unset). Resolving it here keeps the headless
   // spawn at shell:false, which is what protects prompt text on Windows, and avoids Node's
   // DEP0190 shell-with-args deprecation.
   const binDir = makeTempDir();
-  const expected = path.join(binDir, process.platform === "win32" ? "agy.exe" : "agy");
-  if (process.platform === "win32") {
-    fs.writeFileSync(expected, "");
-  } else {
-    writeExecutable(expected, "#!/bin/sh\nexit 0\n");
-  }
+  const expected = path.join(binDir, "agy.exe");
+  fs.writeFileSync(expected, "");
 
-  const resolved = resolveAgyCommand(pathOnlyEnv(binDir));
+  const resolved = resolveAgyCommand(pathOnlyEnv(binDir), null, "win32");
 
   assert.ok(path.isAbsolute(resolved.command), `expected an absolute path, got ${resolved.command}`);
   assert.ok(samePath(resolved.command, expected), `${resolved.command} !== ${expected}`);
@@ -148,20 +148,81 @@ test("resolveAgyCommand resolves a bare name found on PATH to an absolute path w
   assert.equal(resolved.shell, false);
 });
 
-test("resolveAgyCommand keeps the shell for a bare name that only resolves to a .cmd shim", {
-  skip: process.platform === "win32" ? false : "win32-only: .cmd shims do not exist on POSIX"
-}, () => {
-  // Why: Node >= 18.20.2 refuses to spawn a .cmd/.bat with shell:false (EINVAL), so a user whose
-  // agy is a shim (npm-installed wrappers are) can only be launched through a shell. Dropping
-  // this row would make every run fail with EINVAL on those machines.
+test("resolveAgyCommand accepts a bare POSIX name only when it carries the executable bit", () => {
+  // Why: on POSIX the only thing that separates the real `agy` from a same-named data file in an
+  // earlier PATH entry is the executable bit. Resolving a non-executable file would make every
+  // run fail with EACCES while `check` claims agy is installed.
+  const executableDir = makeTempDir();
+  const executable = path.join(executableDir, "agy");
+  writeExecutable(executable, "#!/bin/sh\nexit 0\n");
+
+  const resolved = resolveAgyCommand(pathOnlyEnv(executableDir), null, "linux");
+
+  assert.ok(samePath(resolved.command, executable), `${resolved.command} !== ${executable}`);
+  assert.deepEqual(resolved.prefixArgs, []);
+  assert.equal(resolved.shell, false);
+
+  // The negative half needs a file the OS really refuses to execute. Windows has no executable
+  // bit — fs.accessSync(X_OK) succeeds for every readable file there — so asserting it on win32
+  // would only pin the behaviour of the test's own chmod, not the runtime's check. It runs on
+  // the POSIX cells of the CI matrix, which is where the branch is reachable in production.
+  if (process.platform !== "win32") {
+    const plainDir = makeTempDir();
+    fs.writeFileSync(path.join(plainDir, "agy"), "not an executable\n", { mode: 0o644 });
+
+    const unresolved = resolveAgyCommand(pathOnlyEnv(plainDir), null, "linux");
+
+    assert.equal(unresolved.command, "agy", "a non-executable file must not be adopted as agy");
+    assert.equal(unresolved.shell, null);
+  }
+});
+
+test("resolveAgyCommand keeps the shell for a bare name that only resolves to a .cmd shim", () => {
+  // Why: Node >= 18.20.2 refuses to spawn a .cmd/.bat with shell:false (EINVAL), so the probes
+  // (`--version`, `models`) can only reach a shim through a shell. Those argv are fixed strings.
+  // The prompt-carrying path is refused instead — see the test below.
   const binDir = makeTempDir();
   fs.writeFileSync(path.join(binDir, "agy.cmd"), "@echo off\r\n");
 
-  const resolved = resolveAgyCommand(pathOnlyEnv(binDir));
+  const resolved = resolveAgyCommand(pathOnlyEnv(binDir), null, "win32");
 
   assert.equal(resolved.shell, true);
   assert.deepEqual(resolved.prefixArgs, []);
-  assert.match(resolved.command, /agy/i);
+  assert.match(resolved.command, /agy\.cmd$/i);
+});
+
+test("runHeadlessAgent refuses a .cmd/.bat shim instead of pushing the prompt through a shell", async () => {
+  // Why: with shell:true Node concatenates the argv into one command line and the shell re-parses
+  // it. The headless argv carries the prompt — a full git diff for review/critique, arbitrary user
+  // text for delegate — so `&`, `|`, `>`, `^`, `%VAR%` and newlines inside repository content would
+  // be interpreted by cmd.exe instead of reaching agy (BatBadBut, CVE-2024-27980). Repository
+  // content is attacker-controlled when reviewing a branch or a pull request, so this run must not
+  // start at all. A .cmd named binary is used on POSIX too: the extension, not the OS, is the rule.
+  const binDir = makeTempDir();
+  const marker = path.join(binDir, "shim-was-executed.txt");
+  const shimPath = path.join(binDir, "agy.cmd");
+  if (process.platform === "win32") {
+    fs.writeFileSync(shimPath, `@echo off\r\n@echo ran > "${marker}"\r\n`);
+  } else {
+    writeExecutable(shimPath, `#!/bin/sh\necho ran > "${marker}"\n`);
+  }
+
+  const env = { ...pathOnlyEnv(binDir), AGY_BINARY: "agy.cmd" };
+
+  await assert.rejects(
+    async () =>
+      runHeadlessAgent(makeTempDir(), {
+        prompt: "review this diff: %PATH% & echo pwned",
+        env,
+        readOnly: true
+      }),
+    /AGY_BINARY must point at the real agy executable, not a \.cmd\/\.bat shim/
+  );
+  assert.equal(
+    fs.existsSync(marker),
+    false,
+    "the shim must never be executed: a shell would have parsed the prompt"
+  );
 });
 
 test("resolveAgyCommand leaves the shell decision to the caller when the bare name is not found", () => {
