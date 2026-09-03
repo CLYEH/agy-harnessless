@@ -1,0 +1,19 @@
+# Reference copy of the upstream plugin (kept locally, not part of this repo)
+grok-build-plugin-cc/
+
+node_modules/
+*.log
+logs
+.DS_Store
+**/.DS_Store
+*.tgz
+*.zip
+.env
+.env.*
+!.env.example
+output/
+
+# Development-only harness and protocol documents (not published)
+CLAUDE.md
+.claude/
+docs/
