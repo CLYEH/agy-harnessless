@@ -137,6 +137,26 @@ export function resolveDesktopAppTarget(options = {}) {
   return { command: "antigravity", exists: available };
 }
 
+function hasWindowsTerminal(env, platform) {
+  if (platform !== "win32") {
+    return false;
+  }
+  if (findBinaryOnPath("wt.exe", env, platform)) {
+    return true;
+  }
+  // Windows Store App Execution Aliases (like WindowsApps\wt.exe) are NTFS
+  // AppExecLink reparse points where fs.existsSync returns false and fs.statSync
+  // throws EACCES, while fs.lstatSync succeeds and CreateProcessW launches them.
+  const localAppData = env?.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+  const aliasPath = path.join(localAppData, "Microsoft", "WindowsApps", "wt.exe");
+  try {
+    const stat = fs.lstatSync(aliasPath);
+    return stat.isSymbolicLink() || stat.isFile();
+  } catch {
+    return false;
+  }
+}
+
 export function buildNewWindowLaunchSpec({ cwd, conversationId, binary, platform = process.platform, env = process.env }) {
   const safeId = assertSafeConversationId(conversationId);
   const resolvedCwd = path.resolve(cwd);
@@ -144,7 +164,7 @@ export function buildNewWindowLaunchSpec({ cwd, conversationId, binary, platform
   const agyArgs = ["--conversation", safeId];
 
   if (platform === "win32") {
-    if (findBinaryOnPath("wt.exe", env, platform)) {
+    if (hasWindowsTerminal(env, platform)) {
       return {
         launcher: "windows-terminal",
         command: "wt.exe",
