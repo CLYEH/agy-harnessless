@@ -1,6 +1,6 @@
 {
   "name": "@clyeh/agy-harnessless",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Break Antigravity CLI (agy) out of harness silos — zero-dependency bridge for Claude Code, Codex, and any SKILL.md harness (review, media, resume).",

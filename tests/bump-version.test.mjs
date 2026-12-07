@@ -82,7 +82,8 @@ test("bump-version check mode reports stale metadata", () => {
   assert.match(result.stderr, /\.claude-plugin\/marketplace\.json metadata\.version/);
 });
 
-test("repo manifests are in sync at 0.1.0", () => {
-  const result = run("node", [SCRIPT, "--check", "0.1.0"], { cwd: ROOT });
+test("repo manifests are in sync with package.json version", () => {
+  const pkgVersion = readJson(path.join(ROOT, "package.json")).version;
+  const result = run("node", [SCRIPT, "--check", pkgVersion], { cwd: ROOT });
   assert.equal(result.status, 0, result.stderr);
 });
