@@ -67,7 +67,7 @@ test("Codex skills are isolated from Claude Code skills and resolve the shared b
 
   const codexSkillsDir = path.join(PLUGIN_ROOT, "codex-skills");
   const codexSkills = fs.readdirSync(codexSkillsDir).sort();
-  assert.deepEqual(codexSkills, ["agy", "agy-critique", "agy-delegate", "agy-media", "agy-review"]);
+  assert.deepEqual(codexSkills, ["agy", "agy-critique", "agy-delegate", "agy-import", "agy-media", "agy-review"]);
 
   for (const skillName of codexSkills) {
     const skillDir = path.join(codexSkillsDir, skillName);

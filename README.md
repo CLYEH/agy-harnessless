@@ -11,7 +11,7 @@
 
 Break the [Antigravity CLI](https://github.com/google-antigravity/antigravity-cli) (`agy`) out of harness silos — a zero-dependency bridge for **Claude Code**, **OpenAI Codex**, and **any `SKILL.md` harness** (hardened reviews, adversarial critique, multimodal audio/video/OCR/image-gen, and cross-workspace session resume).
 
-This repository packages a dual-host marketplace plugin (`.claude-plugin/marketplace.json` for Claude Code and `.agents/plugins/marketplace.json` for Codex), five portable Agent Skills (`plugins/agy/codex-skills/`), and a zero-dependency `agy-bridge` Node CLI that shells out directly to the unmodified local `agy` binary. Run status, results, and stop are owned by the bridge (PID + log files). There is no app-server broker, proxy, or credential shim.
+This repository packages a dual-host marketplace plugin (`.claude-plugin/marketplace.json` for Claude Code and `.agents/plugins/marketplace.json` for Codex), six portable Agent Skills (`plugins/agy/codex-skills/`), and a zero-dependency `agy-bridge` Node CLI that shells out directly to the unmodified local `agy` binary. Run status, results, and stop are owned by the bridge (PID + log files). There is no app-server broker, proxy, or credential shim.
 
 ## Quickstart
 
@@ -107,8 +107,8 @@ agy-bridge run --conversation <id> --cwd ../other-repo --write "finish the remai
 The entire runtime is plain Node.js stdlib (`>= 18.18`, zero npm dependencies) with no background daemon, no HTTP broker, and no credential proxy—every command spawns the unmodified local `agy` executable directly with `shell: false`.
 
 - **Claude Code:** native marketplace plugin (`.claude-plugin/marketplace.json`) with `/agy:*` slash commands, the `agy:agy-delegate` subagent, and `SessionStart`/`SessionEnd` hooks.
-- **OpenAI Codex:** native marketplace plugin (`.agents/plugins/marketplace.json` + `.codex-plugin/plugin.json`) exposing 5 isolated skills under `plugins/agy/codex-skills/` without polluting Claude Code's skill list.
-- **Any `SKILL.md` harness (Cursor, Windsurf, OpenCode, Gemini CLI, Cline, Roo Code) or plain shell:** the same 5 skills auto-resolve the bridge in order (`../../scripts/agy-bridge.mjs` → `AGY_BRIDGE_SCRIPT` → global `agy-bridge` on `PATH`), so standalone skill installs work without a plugin system.
+- **OpenAI Codex:** native marketplace plugin (`.agents/plugins/marketplace.json` + `.codex-plugin/plugin.json`) exposing 6 isolated skills under `plugins/agy/codex-skills/` without polluting Claude Code's skill list.
+- **Any `SKILL.md` harness (Cursor, Windsurf, OpenCode, Gemini CLI, Cline, Roo Code) or plain shell:** the same 6 skills auto-resolve the bridge in order (`../../scripts/agy-bridge.mjs` → `AGY_BRIDGE_SCRIPT` → global `agy-bridge` on `PATH`), so standalone skill installs work without a plugin system.
 
 ### Other capabilities
 
@@ -117,7 +117,7 @@ The entire runtime is plain Node.js stdlib (`>= 18.18`, zero npm dependencies) w
 - **Quota, model & agent inspection:** built-in `usage`, `models [--query]`, and `agents` subcommands with both Markdown tables and `--json` output.
 - **Full reasoning effort range:** forwards `--effort` across `low`, `medium`, `high`, `xhigh`, and `max`.
 - **Custom & remote agent routing:** optional `--agent <name>`, `--remote-agent`, and `--project <id-or-name>` flags on `run`.
-- **Claude session transfer (`/agy:import`):** renders a Markdown digest of a Claude Code JSONL transcript (honoring `CLAUDE_CONFIG_DIR`) into a fresh read-only `agy` conversation and returns its `agy --conversation <id>` resume command.
+- **Cross-agent session & context handoff (`/agy:import` / `$agy-import`):** transfers conversations or synthesized context from Claude Code, Codex, Grok Build, Cursor, workspace files, or inline/stdin text into a fresh read-only `agy` conversation (streaming large prompts via `--input-format stream-json` stdin so Windows/POSIX command-line limits are never hit), and optionally auto-opens `agy` via `--open new-window|after-exit|current|app`.
 
 ## Requirements
 
@@ -240,7 +240,7 @@ Choose one of two setups:
 - **Option B — Local clone without global npm install:**
   Clone the repo and either point your harness's skill directory directly at `<clone>/plugins/agy/codex-skills/` (so relative `../../scripts/agy-bridge.mjs` works automatically), or set `AGY_BRIDGE_SCRIPT` to `<clone>/plugins/agy/scripts/agy-bridge.mjs`.
 
-#### Step 2 — Install the 5 skills into your harness
+#### Step 2 — Install the 6 skills into your harness
 
 | Harness | Project-scoped skills directory | User/global skills directory |
 | --- | --- | --- |
@@ -392,15 +392,29 @@ Verified on Windows with the default Gemini model: reading a PNG image, OCR of a
 
 ### `/agy:import`
 
-Transfer the current Claude Code transcript into a new Antigravity conversation:
+Transfer the current conversation or context from Claude Code, Codex, Grok Build, Cursor, a workspace file, or inline/stdin text into a new read-only Antigravity conversation — and optionally auto-open `agy`:
 
-```text
+```bash
+# Inside Claude Code
 /agy:import
-/agy:import --source ~/.claude/projects/.../session.jsonl
-/agy:import --model gemini-3.6-flash-high --effort high
+/agy:import --open new-window
+/agy:import --open after-exit
+/agy:import --open app
+
+# From Codex, Grok Build, Cursor, or plain shell
+agy-bridge import --from codex --open new-window
+agy-bridge import --from grok --open after-exit
+agy-bridge import --from cursor --context "Debugging checkout retry lock ordering in src/retry.ts" --open new-window
+agy-bridge import --from file --source ./handoff.md --open current
 ```
 
-`agy` has no session import, so this is a best-effort transfer of the visible conversation: the bridge renders the Claude transcript (user and assistant turns; tool outputs are not replayed) into a Markdown digest, starts a read-only `agy` conversation with it as context, and asks for a one-paragraph summary. The output includes the new conversation id and the resume hint `agy --conversation <id>`.
+- **No `ENAMETOOLONG` on large transcripts:** prompts over 8 KB are streamed automatically via `agy --input-format stream-json --output-format stream-json` on stdin, avoiding Windows' 32 KB `CreateProcessW` limit.
+- **`--open` modes:**
+  - `none` (default): prints the conversation ID and `agy --conversation <id>`.
+  - `new-window` (`new`, `window`, `terminal`): opens a new terminal window immediately running `agy --conversation <id>` in the target repo.
+  - `after-exit` (`on-exit`, `handoff`): spawns a lightweight watcher that opens `agy --conversation <id>` in a terminal window the moment the host agent process exits.
+  - `current` (`here`, `same-terminal`): launches `agy --conversation <id>` directly in the current terminal when invoked from an interactive TTY; inside a non-TTY agent host, copies `agy --conversation <id>` to the clipboard and prints next steps.
+  - `app` (`desktop`, `gui`): opens the Antigravity Desktop App on the workspace and copies `agy --conversation <id>` to the clipboard (Antigravity Desktop App does not currently expose a public CLI/URI flag to jump directly to a CLI conversation ID).
 
 ### `/agy:runs`
 

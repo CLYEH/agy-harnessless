@@ -16,6 +16,10 @@ const BINARY_ENV = "AGY_BINARY";
 const AGY_HOME_ENV = "AGY_HOME";
 const PRINT_TIMEOUT_ENV = "AGY_PRINT_TIMEOUT";
 const MAX_DEEP_TRANSCRIPT_BYTES = 8 * 1024 * 1024;
+// Windows CreateProcessW caps the full command line at 32,767 UTF-16 code units.
+// Prompts longer than this threshold are sent via `--input-format stream-json`
+// on stdin so large session imports, diffs, and prompts never hit ENAMETOOLONG.
+export const MAX_ARGV_PROMPT_CHARS = 8000;
 // agy's own default is 5m, which is far too short for a review of a large diff.
 const DEFAULT_PRINT_TIMEOUT = "30m";
 // Windows PATHEXT default, used when the environment does not set one.
@@ -698,6 +702,7 @@ function normalizeAddDirs(primaryCwd, extraAddDirs = []) {
 
 function buildHeadlessArgs(prompt, options = {}) {
   const args = [];
+  const useStdinStream = Boolean(options.useStdinStream);
 
   if (options.resumeSessionId) {
     args.push("--conversation", options.resumeSessionId);
@@ -705,7 +710,11 @@ function buildHeadlessArgs(prompt, options = {}) {
     args.push("-c");
   }
 
-  args.push("-p", prompt);
+  if (useStdinStream) {
+    args.push("--input-format", "stream-json");
+  } else {
+    args.push("-p", prompt);
+  }
 
   // Spawning with `cwd` is not enough: headless agy then has no active
   // workspace and its file tools fall back to ~/.gemini/antigravity-cli.
@@ -718,7 +727,9 @@ function buildHeadlessArgs(prompt, options = {}) {
   // Default to stream-json so conversation_id is captured immediately from the
   // `init` event and live tool/step progress streams into job logs while still
   // delivering the full final envelope in the `result` event.
-  args.push("--output-format", options.outputFormat === "json" ? "json" : "stream-json");
+  // Note: `--input-format stream-json` strictly requires `--output-format stream-json`.
+  const outputFormat = useStdinStream || options.outputFormat !== "json" ? "stream-json" : "json";
+  args.push("--output-format", outputFormat);
 
   if (options.jsonSchema) {
     const schemaText =
@@ -855,9 +866,15 @@ export function runHeadlessAgent(cwd, options = {}) {
 
   // The directory named by --add-dir and the directory the child runs in must be the same one.
   const resolvedCwd = path.resolve(options.cwd ?? cwd);
+  const maxArgvChars =
+    Number.isFinite(Number(options.maxArgvPromptChars)) && Number(options.maxArgvPromptChars) > 0
+      ? Number(options.maxArgvPromptChars)
+      : MAX_ARGV_PROMPT_CHARS;
+  const useStdinStream = Boolean(options.useStdinStream) || prompt.length > maxArgvChars;
   const args = buildHeadlessArgs(prompt, {
     ...options,
-    cwd: resolvedCwd
+    cwd: resolvedCwd,
+    useStdinStream
   });
 
   const platform = options.platform ?? process.platform;
@@ -887,11 +904,21 @@ export function runHeadlessAgent(cwd, options = {}) {
     const child = spawn(command, [...prefixArgs, ...args], {
       cwd: resolvedCwd,
       env: options.env ?? process.env,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [useStdinStream ? "pipe" : "ignore", "pipe", "pipe"],
       detached,
       shell: shell ?? false,
       windowsHide: true
     });
+
+    if (useStdinStream && child.stdin) {
+      // Ignore EPIPE when the child exits early (e.g. unsupported flag retry or auth error).
+      child.stdin.on("error", () => {});
+      const streamPayload = JSON.stringify({
+        event: "user",
+        message: { content: prompt }
+      });
+      child.stdin.end(`${streamPayload}\n`, "utf8");
+    }
 
     const agentPid = child.pid ?? null;
     // Initial spawn event has no threadId yet; in stream-json mode the `init`
@@ -1072,34 +1099,54 @@ export function runHeadlessAgent(cwd, options = {}) {
   });
 }
 
+function buildTransferPrompt(sourceLabel) {
+  if (!sourceLabel || sourceLabel === "Claude Code") {
+    return TRANSFER_PROMPT;
+  }
+  return [
+    `This is a Markdown transcript/context handoff from a ${sourceLabel} session.`,
+    "Read it so you have the full context when the user resumes this conversation in Antigravity.",
+    "Do not make any file changes or run commands. Reply with one short paragraph confirming you have the context and naming the current task or state."
+  ].join(" ");
+}
+
 /**
- * agy has no session import, so "import" transfers the visible Claude
- * conversation instead: a Markdown digest of the transcript is replayed as the
- * first prompt of a fresh, read-only Antigravity conversation the user can
- * then resume interactively.
+ * agy has no native session import, so "import" transfers the visible session
+ * or context instead: a Markdown digest is replayed as the first prompt of a
+ * fresh, read-only Antigravity conversation the user can then resume.
  */
 export async function runTransfer(cwd, options = {}) {
-  const sourcePath = options.sourcePath;
-  if (!sourcePath) {
-    throw new Error("A Claude transcript path is required to transfer the session.");
-  }
+  const sourcePath = options.sourcePath ?? null;
+  const sourceLabel = options.sourceLabel ?? "Claude Code";
+  let digest = typeof options.digest === "string" ? options.digest.trim() : "";
 
-  const digest = buildTranscriptDigest(fs.readFileSync(sourcePath, "utf8"), {
-    maxChars: options.maxChars
-  });
   if (!digest) {
-    throw new Error(`No Claude user or assistant messages were found in ${sourcePath}.`);
+    if (!sourcePath) {
+      throw new Error("A session transcript path or context text is required to transfer the session.");
+    }
+    digest = buildTranscriptDigest(fs.readFileSync(sourcePath, "utf8"), {
+      maxChars: options.maxChars
+    });
+    if (!digest) {
+      throw new Error(`No ${sourceLabel} user or assistant messages were found in ${sourcePath}.`);
+    }
   }
 
-  emitProgress(options.onProgress, "Transferring the Claude session into an Antigravity conversation.", "transferring");
+  emitProgress(
+    options.onProgress,
+    `Transferring the ${sourceLabel} context into an Antigravity conversation.`,
+    "transferring"
+  );
 
   const result = await runHeadlessAgent(cwd, {
-    prompt: `${TRANSFER_PROMPT}\n\n${digest}`,
+    prompt: `${buildTransferPrompt(sourceLabel)}\n\n${digest}`,
     readOnly: true,
     binary: options.binary,
     env: options.env,
     model: options.model,
     effort: options.effort,
+    project: options.project,
+    addDirs: options.addDirs,
     onProgress: options.onProgress
   });
 

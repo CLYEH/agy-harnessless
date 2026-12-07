@@ -7,7 +7,8 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 import { parseArgs, splitRawArgumentString } from "./lib/args.mjs";
-import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
+import { launchConversation, normalizeOpenMode } from "./lib/launcher.mjs";
+import { resolveTransferSource } from "./lib/session-transfer.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 import {
   collectReviewContext,
@@ -102,7 +103,7 @@ const SUBCOMMAND_USAGE = {
   run:
     "node scripts/agy-bridge.mjs run [--background|--wait] [--write] [--conversation <id>|--resume-last|--resume|--fresh] [--model <model>] [--effort <low|medium|high|xhigh|max>] [--add-dir <dir>...] [--json-schema <json-or-file>] [--agent <name>] [--remote-agent] [--project <id-or-name>] [--prompt-file <path>] [--cwd <dir>] [--json] [prompt]",
   import:
-    "node scripts/agy-bridge.mjs import [--source <claude-jsonl>] [--model <model>] [--effort <low|medium|high|xhigh|max>] [--cwd <dir>] [--json]",
+    "node scripts/agy-bridge.mjs import [--from <auto|claude|...|cursor|file|text>] [--source <path>] [--context <text>] [--open <none|new-window|current|after-exit|app>] [--wait-pid <pid>] [--model <model>] [--effort <low|medium|high|xhigh|max>] [--project <id-or-name>] [--add-dir <dir>...] [--cwd <dir>] [--json] [context]",
   runs:
     "node scripts/agy-bridge.mjs runs [run-id] [--wait] [--timeout-ms <ms>] [--all] [--cwd <dir>] [--json]",
   show: "node scripts/agy-bridge.mjs show [run-id] [--cwd <dir>] [--json]",
@@ -949,8 +950,9 @@ function buildTaskRequest({
 }
 
 function renderTransferResult(payload) {
+  const sourceLabel = payload.sourceLabel || "Claude Code";
   const lines = [
-    "Transferred the Claude session into an Antigravity conversation.",
+    `Transferred the ${sourceLabel} session into an Antigravity conversation.`,
     payload.threadId
       ? `Antigravity conversation ID: ${payload.threadId}`
       : "Antigravity conversation ID: (not reported by agy)",
@@ -958,6 +960,9 @@ function renderTransferResult(payload) {
       ? `Resume in Antigravity: ${payload.resumeCommand}`
       : "Resume with: agy --conversation <id>"
   ];
+  if (payload.launch?.message) {
+    lines.push(`Auto-open (${payload.launch.mode}): ${payload.launch.message}`);
+  }
   if (payload.summary) {
     lines.push("", payload.summary);
   }
@@ -966,38 +971,77 @@ function renderTransferResult(payload) {
 
 async function executeTransfer(cwd, options = {}) {
   ensureAgyAvailable(cwd);
-  const sourcePath = resolveClaudeSessionPath(cwd, {
-    source: options.source
+  const openMode = normalizeOpenMode(options.open);
+  const transferSource = resolveTransferSource(cwd, {
+    from: options.from,
+    source: options.source,
+    context: options.context
   });
-  // agy cannot import a transcript, so a digest of the visible conversation is
-  // replayed as the opening prompt of a new conversation. Tool outputs are not
-  // replayed.
+  // agy cannot natively import external transcripts, so a digest of the visible
+  // conversation/context is replayed as the opening prompt of a new read-only
+  // Antigravity conversation.
   const snapshotBefore = collectWorkingTreeSnapshot(cwd);
   const result = await runTransfer(cwd, {
-    sourcePath,
+    sourcePath: transferSource.sourcePath,
+    sourceLabel: transferSource.sourceLabel,
+    digest: transferSource.digest,
     model: options.model,
-    effort: options.effort
+    effort: options.effort,
+    project: options.project,
+    addDirs: options.addDirs
   });
-  // The transfer is read-only, and read-only is not enforced by agy.
   const unexpectedChanges = diffWorkingTreeSnapshots(snapshotBefore, collectWorkingTreeSnapshot(cwd), cwd);
+  const resumeCommand = result.resumeCommand ?? (result.threadId ? `agy --conversation ${result.threadId}` : null);
+  const deferCurrentTtyLaunch =
+    openMode === "current" && Boolean(process.stdin.isTTY && process.stdout.isTTY) && !options.dryRun;
+
+  let launch = {
+    mode: openMode,
+    launched: false,
+    status: "skipped",
+    message: null
+  };
+  if (openMode !== "none" && result.threadId && !deferCurrentTtyLaunch) {
+    launch = launchConversation({
+      mode: openMode,
+      cwd,
+      conversationId: result.threadId,
+      waitPid: options.waitPid,
+      dryRun: Boolean(options.dryRun)
+    });
+  } else if (deferCurrentTtyLaunch && result.threadId) {
+    launch = {
+      mode: "current",
+      launched: true,
+      status: "launching",
+      launcher: "current-tty",
+      message: `Opening \`${resumeCommand}\` in the current terminal...`
+    };
+  }
+
   const payload = {
     threadId: result.threadId,
-    resumeCommand: result.resumeCommand ?? (result.threadId ? `agy --conversation ${result.threadId}` : null),
-    sourcePath,
-    sessionId: path.basename(sourcePath, ".jsonl"),
+    resumeCommand,
+    sourceKind: transferSource.sourceKind,
+    sourceLabel: transferSource.sourceLabel,
+    sourcePath: transferSource.sourcePath,
+    sessionId: transferSource.sessionId,
+    launch,
     summary: result.summary,
     stdout: result.stdout
   };
 
-  // No summary field: a transfer is not a tracked job, so nothing consumes one. The agy summary
-  // paragraph the user sees lives in payload.summary and in the rendered output.
-  return applyUnexpectedChanges(
+  const renderedResult = applyUnexpectedChanges(
     {
       payload,
       rendered: renderTransferResult(payload)
     },
     unexpectedChanges
   );
+  return {
+    ...renderedResult,
+    deferCurrentTtyLaunch
+  };
 }
 
 function readTaskPrompt(cwd, options, positionals) {
@@ -1245,8 +1289,9 @@ async function handleTask(argv) {
 }
 
 async function handleTransfer(argv) {
-  const { options } = parseCommandInput(argv, {
-    valueOptions: ["cwd", "source", "model", "effort"],
+  const { options, positionals } = parseCommandInput(argv, {
+    valueOptions: ["cwd", "from", "source", "context", "open", "wait-pid", "model", "effort", "project", "add-dir"],
+    multiValueOptions: ["add-dir"],
     booleanOptions: ["json"],
     aliasMap: {
       m: "model"
@@ -1256,12 +1301,39 @@ async function handleTransfer(argv) {
   const cwd = resolveCommandCwd(options);
   const model = options.model ? String(options.model).trim() : null;
   const effort = normalizeReasoningEffort(options.effort);
-  const { payload, rendered } = await executeTransfer(cwd, {
+  const project = options.project ? String(options.project).trim() : null;
+  const addDirs = resolveAddDirOptions(cwd, options["add-dir"]);
+  const positionalContext = positionals.join(" ").trim();
+  const explicitFrom = String(options.from ?? "").trim().toLowerCase();
+  const wantsStdinContext =
+    options.context === "-" || explicitFrom === "stdin" || (explicitFrom === "text" && !options.context && !positionalContext);
+  const inlineContext =
+    (options.context && options.context !== "-" ? String(options.context).trim() : "") ||
+    positionalContext ||
+    (wantsStdinContext ? readStdinIfPiped().trim() : "");
+
+  const { payload, rendered, deferCurrentTtyLaunch } = await executeTransfer(cwd, {
+    from: options.from,
     source: options.source,
+    context: inlineContext || null,
+    open: options.open,
+    waitPid: options["wait-pid"],
     model,
-    effort
+    effort,
+    project,
+    addDirs,
+    dryRun: process.env.AGY_OPEN_DRY_RUN === "1"
   });
   outputCommandResult(payload, rendered, options.json);
+
+  if (deferCurrentTtyLaunch && payload.threadId) {
+    launchConversation({
+      mode: "current",
+      cwd,
+      conversationId: payload.threadId,
+      dryRun: process.env.AGY_OPEN_DRY_RUN === "1"
+    });
+  }
 }
 
 async function readStoredJobWithRetry(workspaceRoot, jobId, options = {}) {
