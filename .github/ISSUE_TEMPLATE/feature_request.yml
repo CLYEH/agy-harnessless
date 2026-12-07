@@ -1,0 +1,30 @@
+name: Feature Request
+description: Propose a new capability, harness integration, or architectural change before opening a PR
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use Case
+      description: What workflow or pain point does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the proposed CLI flags, skill behavior, or architecture.
+    validations:
+      required: true
+  - type: checkboxes
+    id: invariants
+    attributes:
+      label: Compatibility with Project Invariants
+      options:
+        - label: Compatible with zero runtime npm dependencies (Node stdlib only)
+          required: true
+        - label: Invokes only the unmodified official local `agy` CLI (no proxy / OAuth shim)
+          required: true
+        - label: Works across Windows, macOS, and Linux
+          required: false

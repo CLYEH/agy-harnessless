@@ -1,0 +1,35 @@
+name: Bug Report
+description: Report a bug or cross-platform issue in agy-harnessless
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly, including the exact command or slash/skill trigger you ran.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Error output / logs
+      description: Paste the exact error message or stderr (redact any private paths or tokens).
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Node version, agy version, and host harness (Claude Code / Codex / Cursor / etc.)
+      placeholder: "Windows 11 · Node 22.14 · agy 1.5.25 · Claude Code"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps to reproduce the problem.
+    validations:
+      required: true
