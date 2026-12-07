@@ -1,6 +1,6 @@
 ---
 description: Transfer the current Claude Code session into a new Antigravity conversation
-argument-hint: "[--source <claude-jsonl>]"
+argument-hint: "[--source <claude-jsonl>] [--model <model>] [--effort <low|medium|high|xhigh|max>]"
 disable-model-invocation: true
 allowed-tools: Bash(node:*)
 ---

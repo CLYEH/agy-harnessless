@@ -7,6 +7,7 @@ import { resolveWorkspaceRoot } from "./workspace.mjs";
 
 const STATE_VERSION = 1;
 const PLUGIN_DATA_ENV = "CLAUDE_PLUGIN_DATA";
+const AGY_PLUGIN_DATA_ENV = "AGY_PLUGIN_DATA";
 const FALLBACK_STATE_ROOT_DIR = path.join(os.tmpdir(), "agy-cc-runs");
 const STATE_FILE_NAME = "state.json";
 const LOCK_FILE_NAME = "state.json.lock";
@@ -14,6 +15,9 @@ const JOBS_DIR_NAME = "jobs";
 const MAX_JOBS = 50;
 const LOCK_MAX_ATTEMPTS = 100;
 const LOCK_RETRY_MS = 20;
+const RENAME_MAX_ATTEMPTS = 5;
+const RENAME_RETRY_MS = 20;
+const RETRYABLE_RENAME_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
 /**
  * A lock older than this is broken even when its owner pid still looks alive. Far above any
  * real critical section (the longest is saveState pruning up to MAX_JOBS artifacts under a
@@ -64,7 +68,7 @@ export function resolveStateDir(cwd) {
   const slugSource = path.basename(workspaceRoot) || "workspace";
   const slug = slugSource.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "workspace";
   const hash = createHash("sha256").update(canonicalWorkspaceRoot).digest("hex").slice(0, 16);
-  const pluginDataDir = process.env[PLUGIN_DATA_ENV];
+  const pluginDataDir = process.env[PLUGIN_DATA_ENV] || process.env[AGY_PLUGIN_DATA_ENV];
   const stateRoot = pluginDataDir ? path.join(pluginDataDir, "state") : FALLBACK_STATE_ROOT_DIR;
   return path.join(stateRoot, `${slug}-${hash}`);
 }
@@ -89,7 +93,27 @@ function writeFileAtomic(filePath, content) {
     `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`
   );
   fs.writeFileSync(tempPath, content, "utf8");
-  fs.renameSync(tempPath, filePath);
+  try {
+    // Windows rename over an existing file can transiently throw EPERM/EBUSY when
+    // an antivirus scanner or indexer inspects the target file; retry briefly.
+    for (let attempt = 0; attempt < RENAME_MAX_ATTEMPTS; attempt += 1) {
+      try {
+        fs.renameSync(tempPath, filePath);
+        return;
+      } catch (error) {
+        if (!RETRYABLE_RENAME_CODES.has(error?.code) || attempt === RENAME_MAX_ATTEMPTS - 1) {
+          throw error;
+        }
+        sleepMs(RENAME_RETRY_MS * (attempt + 1));
+      }
+    }
+  } catch (error) {
+    try {
+      fs.unlinkSync(tempPath);
+    } catch {
+    }
+    throw error;
+  }
 }
 
 /** Liveness probe for the pid recorded in a lock file. EPERM/EACCES means alive. */
@@ -344,13 +368,15 @@ export function claimJobTerminal(cwd, jobId, nextStatus, patch = {}) {
       nextJob.cancelledAt = patch.cancelledAt ?? completedAt;
     }
 
-    writeJobFileUnlocked(cwd, jobId, nextJob);
+    const resolvedThreadId =
+      patch.threadId !== undefined ? patch.threadId : (existing.threadId ?? null);
+    writeJobFileUnlocked(cwd, jobId, { ...nextJob, threadId: resolvedThreadId });
     upsertJobInState(state, {
       id: jobId,
       status: nextStatus,
       phase: nextJob.phase,
       summary: nextJob.summary ?? existing.summary,
-      threadId: nextJob.threadId ?? existing.threadId ?? null,
+      threadId: resolvedThreadId,
       turnId: nextJob.turnId ?? existing.turnId ?? null,
       pid: null,
       agentPid: null,

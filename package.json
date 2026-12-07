@@ -1,16 +1,20 @@
 {
-  "name": "@clyeh/agy-plugin-cc",
+  "name": "@clyeh/agy-harnessless",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Antigravity ↔ Claude Code bridge for review, critique, and delegation.",
+  "description": "Break Antigravity CLI (agy) out of harness silos — zero-dependency bridge for Claude Code, Codex, and any SKILL.md harness (review, media, resume).",
   "license": "Apache-2.0",
+  "bin": {
+    "agy-bridge": "./plugins/agy/scripts/agy-bridge.mjs"
+  },
   "engines": {
     "node": ">=18.18.0"
   },
   "scripts": {
     "bump-version": "node scripts/bump-version.mjs",
     "check-version": "node scripts/bump-version.mjs --check",
-    "test": "node tests/run-tests.mjs"
+    "test": "node tests/run-tests.mjs",
+    "validate": "node scripts/validate.mjs"
   }
 }

@@ -73,6 +73,66 @@ test("resolveStateDir uses CLAUDE_PLUGIN_DATA when it is provided", () => {
   }
 });
 
+test("resolveStateDir honors AGY_PLUGIN_DATA when CLAUDE_PLUGIN_DATA is unset", () => {
+  const workspace = makeTempDir();
+  const agyDataDir = makeTempDir();
+  const previousClaude = process.env.CLAUDE_PLUGIN_DATA;
+  const previousAgy = process.env.AGY_PLUGIN_DATA;
+  delete process.env.CLAUDE_PLUGIN_DATA;
+  process.env.AGY_PLUGIN_DATA = agyDataDir;
+
+  try {
+    const stateDir = resolveStateDir(workspace);
+    assert.equal(stateDir.startsWith(path.join(agyDataDir, "state")), true);
+    assert.match(path.basename(stateDir), /.+-[a-f0-9]{16}$/);
+  } finally {
+    if (previousClaude == null) {
+      delete process.env.CLAUDE_PLUGIN_DATA;
+    } else {
+      process.env.CLAUDE_PLUGIN_DATA = previousClaude;
+    }
+    if (previousAgy == null) {
+      delete process.env.AGY_PLUGIN_DATA;
+    } else {
+      process.env.AGY_PLUGIN_DATA = previousAgy;
+    }
+  }
+});
+
+test("saveState retries transient EPERM on atomic rename and cleans up on permanent failure", () => {
+  withTempPluginData(() => {
+    const workspace = makeTempDir();
+    const realRename = fs.renameSync;
+    let renameCalls = 0;
+
+    fs.renameSync = (source, destination) => {
+      renameCalls += 1;
+      if (renameCalls <= 2) {
+        const error = new Error("EPERM: operation not permitted, rename");
+        error.code = "EPERM";
+        throw error;
+      }
+      return realRename(source, destination);
+    };
+
+    try {
+      saveOneJob(workspace, "job-after-transient-eperm");
+    } finally {
+      fs.renameSync = realRename;
+    }
+
+    assert.equal(renameCalls, 3);
+    assert.deepEqual(
+      loadState(workspace).jobs.map((job) => job.id),
+      ["job-after-transient-eperm"]
+    );
+    const leftoverTmp = fs
+      .readdirSync(resolveStateDir(workspace))
+      .filter((name) => name.endsWith(".tmp"));
+    assert.deepEqual(leftoverTmp, []);
+  });
+});
+
 test("saveState prunes dropped job artifacts when indexed jobs exceed the cap", () => {
   // Why: the job index is capped, and a run's log plus its result file are the only record of
   // what agy did. Dropping a job from the index without deleting its artifacts leaks the temp

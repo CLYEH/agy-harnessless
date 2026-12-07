@@ -1,6 +1,6 @@
 ---
-description: Delegate investigation, an explicit fix request, or follow-up work to the Antigravity delegate subagent
-argument-hint: "[--background|--wait] [--resume|--fresh] [--model <model>] [--effort <low|medium|high>] [what Antigravity should investigate, solve, or continue]"
+description: Delegate investigation, an explicit fix request, multimodal media work, or follow-up work to the Antigravity delegate subagent
+argument-hint: "[--background|--wait] [--conversation <id>|--resume|--fresh] [--model <model>] [--effort <low|medium|high|xhigh|max>] [--add-dir <dir>...] [--json-schema <schema>] [--agent <name>] [--remote-agent] [--project <id>] [--cwd <dir>] [what Antigravity should investigate, solve, or continue]"
 allowed-tools: Bash(node:*), AskUserQuestion, Agent
 ---
 
@@ -17,8 +17,16 @@ Execution mode:
 - If the request includes `--wait`, run the `agy:agy-delegate` subagent in the foreground.
 - If neither flag is present, default to foreground.
 - Prefer bridge `--background` for long or open-ended work so the run records both `bridgePid` (Node worker) and `agentPid` (agy child).
-- `--background` and `--wait` are execution flags for Claude Code. Do not forward them to `run`, and do not treat them as part of the natural-language task text.
-- `--model` and `--effort` are runtime-selection flags. Preserve them for the forwarded `run` call, but do not treat them as part of the natural-language task text.
+- Keep `--background` or `--wait` in the prompt forwarded to `agy:agy-delegate` so the subagent can choose foreground vs bridge `--background` (the subagent strips them from the natural-language task text).
+- `--model`, `--effort`, `--conversation`, `--cwd`, repeatable `--add-dir <dir>`, `--json-schema <schema>`, `--agent <name>`, `--remote-agent`, and `--project <id>` are runtime-selection flags. Preserve them for the forwarded `run` call, and do not treat them as part of the natural-language task text.
+- If the request includes `--conversation <id>`, do not ask whether to continue and do not call `run-resume-candidate`. Forward `--conversation <id>` directly to the subagent.
+- If the user asks to search for or resume a specific local Antigravity conversation without providing an ID, search first via:
+
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-bridge.mjs" conversations --query "<keywords>"
+```
+
+  (retry with `--deep` if title search finds nothing). If multiple conversations match, ask the user which ID to resume, then forward `--conversation <id>` (and `--cwd <dir>` if targeting another workspace) to the subagent.
 - If the request includes `--resume`, do not ask whether to continue. The user already chose.
 - If the request includes `--fresh`, do not ask whether to continue. The user already chose.
 - Otherwise, before starting Antigravity, check for a resumable delegate thread from this Claude session by running:

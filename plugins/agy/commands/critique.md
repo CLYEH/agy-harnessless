@@ -1,6 +1,6 @@
 ---
 description: Run an Antigravity critique that challenges the implementation approach and design choices
-argument-hint: '[--wait|--background] [--base <ref>] [--scope auto|working-tree|branch] [--model <model>] [--effort <low|medium|high>] [focus ...]'
+argument-hint: '[--wait|--background] [--base <ref>] [--scope auto|working-tree|branch] [--model <model>] [--effort <low|medium|high|xhigh|max>] [--add-dir <dir>...] [focus ...]'
 disable-model-invocation: true
 allowed-tools: Read, Glob, Grep, Bash(node:*), Bash(git:*), AskUserQuestion
 ---
@@ -38,8 +38,8 @@ Argument handling:
 - Preserve the user's arguments exactly.
 - Do not strip `--wait` or `--background` yourself.
 - Do not weaken the critique framing or rewrite the user's focus text.
-- `--model` and `--effort` are runtime-selection flags. Preserve them for the bridge call; do not treat them as focus text.
-- Leave `--model` and `--effort` unset unless the user explicitly asks for them. Accepted effort values: `low`, `medium`, `high`.
+- `--model`, `--effort`, and repeatable `--add-dir <dir>` are runtime-selection flags. Preserve them for the bridge call; do not treat them as focus text.
+- Leave `--model` and `--effort` unset unless the user explicitly asks for them. Accepted effort values: `low`, `medium`, `high`, `xhigh`, `max`.
 - The bridge script parses `--wait` and `--background`. Bridge `--background` owns the long-running process group (detached `run-worker` + agy agent). Claude Code's `Bash(..., run_in_background: true)` is only for the short enqueue call, not the long critique process.
 - `/agy:critique` uses the same review target selection as `/agy:review`.
 - Unlike `/agy:review`, `/agy:critique` can still take extra focus text after the flags.

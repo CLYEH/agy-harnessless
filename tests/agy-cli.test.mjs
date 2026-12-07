@@ -14,10 +14,19 @@ import { makeTempDir, run, writeExecutable } from "./helpers.mjs";
 import {
   DIRECT_ANSWER_SUFFIX,
   READ_ONLY_PREAMBLE,
+  READ_ONLY_SETTINGS,
   buildReviewPrompt,
   getAgyAuthStatus,
   getAgyAvailability,
+  getAgyUsage,
+  listAgyAgents,
+  listAgyConversations,
+  listAgyModels,
+  parseAgentsOutput,
+  parseConversationsOutput,
+  parseModelsOutput,
   parseStructuredOutput,
+  parseUsageOutput,
   resolveAgyBinary,
   resolveAgyCommand,
   runHeadlessAgent,
@@ -252,6 +261,8 @@ test("getAgyAuthStatus uses models probe success as logged in", () => {
   const auth = getAgyAuthStatus(process.cwd(), { env });
   assert.equal(auth.loggedIn, true);
   assert.equal(auth.source, "models-probe");
+  assert.equal(auth.modelCount, 8);
+  assert.doesNotMatch(auth.detail, /\t/);
 });
 
 test("getAgyAuthStatus treats failed models as not logged in", () => {
@@ -281,17 +292,14 @@ test("runHeadlessAgent captures stdout and conversation id from fake agy", async
   // Why: without --add-dir the headless agent has no workspace at all and reads/writes land in
   // ~/.gemini/antigravity-cli (VERIFIED). A run without it silently reviews the wrong tree.
   assert.equal(valueOf(result.args, "--add-dir"), cwd);
-  // Why: text mode does not return a conversation id, so resume would be impossible.
-  assert.equal(valueOf(result.args, "--output-format"), "json");
+  // Why: stream-json captures conversation_id immediately from `init` and streams live progress.
+  assert.equal(valueOf(result.args, "--output-format"), "stream-json");
 });
 
-test("read-only runs pass --mode plan --sandbox and never --dangerously-skip-permissions", async () => {
-  // Why: headless runs have no user to click Approve. `--mode plan` is a model-level instruction,
-  // not a boundary — VERIFIED, a plan-mode run created a file on this machine — and `--sandbox`
-  // only restricts the terminal and is a no-op on Windows. The flags are still the first line of
-  // defence and must never be traded for `--dangerously-skip-permissions`, which auto-approves
-  // every tool call; the read-only preamble and the bridge's post-run change detection are what
-  // mitigate the rest.
+test("read-only runs pass --mode plan --sandbox --settings and never --dangerously-skip-permissions", async () => {
+  // Why: headless runs have no user to click Approve. On agy 1.5+, ephemeral `--settings` deny
+  // rules (`write_file(*)`, `edit_file(*)`) hard-block file edits at the harness layer alongside
+  // `--mode plan --sandbox`, the READ-ONLY preamble, and post-run change detection.
   const { env } = fakeAgy();
   const cwd = makeTempDir();
 
@@ -303,6 +311,7 @@ test("read-only runs pass --mode plan --sandbox and never --dangerously-skip-per
 
   assert.equal(valueOf(result.args, "--mode"), "plan");
   assert.ok(result.args.includes("--sandbox"), result.args.join(" "));
+  assert.equal(valueOf(result.args, "--settings"), JSON.stringify(READ_ONLY_SETTINGS));
   assert.ok(!result.args.includes("--dangerously-skip-permissions"), result.args.join(" "));
   // Why: in plan mode agy answers any prompt with "I created an implementation plan" unless the
   // prompt says otherwise (VERIFIED), so the review text would never reach the user.
@@ -354,6 +363,7 @@ test("write runs pass --dangerously-skip-permissions and drop plan mode", async 
 
   assert.ok(result.args.includes("--dangerously-skip-permissions"), result.args.join(" "));
   assert.ok(!result.args.includes("--mode"), result.args.join(" "));
+  assert.ok(!result.args.includes("--settings"), result.args.join(" "));
   assert.doesNotMatch(promptOf(result.args), READ_ONLY_SUFFIX);
 });
 
@@ -720,4 +730,157 @@ test("resolveClaudeSessionPath honors CLAUDE_CONFIG_DIR and refuses paths outsid
   });
   assert.equal(outside.status, 0, outside.stderr);
   assert.equal(JSON.parse(outside.stdout).ok, false, "a transcript outside the projects dir must be rejected");
+});
+
+test("parseModelsOutput handles tab-separated display names and bare slugs", () => {
+  const models = parseModelsOutput("gemini-4-neon-high\tGemini 4 Neon (High)\nbare-model\n");
+  assert.deepEqual(models, [
+    { id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+    { id: "bare-model", name: "bare-model" }
+  ]);
+});
+
+test("listAgyModels filters models by query terms", () => {
+  const { env } = fakeAgy();
+  const report = listAgyModels(process.cwd(), { env, query: "claude opus" });
+  assert.equal(report.total, 8);
+  assert.equal(report.matched, 1);
+  assert.equal(report.models[0].id, "claude-opus-4-6-thinking");
+});
+
+test("parseConversationsOutput parses rows and sorts newest-first", () => {
+  const sample = [
+    "Saved conversations: 2 (total 6.0 MB)",
+    "",
+    "ID                                    SIZE      MODIFIED          STATUS  TITLE",
+    "11111111-1111-4111-8111-111111111111  141.8 KB  2026-05-20 12:43  idle    Older Topic",
+    "33333333-3333-4333-8333-333333333333  5.8 MB    2026-12-07 11:21  active  Newer Topic",
+    "",
+    "Showing 2 of 2 conversations (use --limit 0 to show all)."
+  ].join("\n");
+
+  const parsed = parseConversationsOutput(sample);
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].id, "33333333-3333-4333-8333-333333333333");
+  assert.equal(parsed[0].status, "active");
+  assert.equal(parsed[1].id, "11111111-1111-4111-8111-111111111111");
+});
+
+test("listAgyConversations searches title, ID, status, and deep transcript contents", () => {
+  const { binDir } = fakeAgy();
+  const agyHome = makeTempDir();
+  const transcriptDir = path.join(
+    agyHome,
+    "brain",
+    "22222222-2222-4222-8222-222222222222",
+    ".system_generated",
+    "logs"
+  );
+  fs.mkdirSync(transcriptDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(transcriptDir, "transcript.jsonl"),
+    JSON.stringify({ role: "user", text: "debug the hidden-quantum-cache bug" }) + "\n",
+    "utf8"
+  );
+  const env = buildEnv(binDir, { AGY_HOME: agyHome });
+
+  const byTitle = listAgyConversations(process.cwd(), { env, query: "indoor floor" });
+  assert.equal(byTitle.total, 3);
+  assert.equal(byTitle.matched, 1);
+  assert.equal(byTitle.conversations[0].id, "11111111-1111-4111-8111-111111111111");
+  assert.equal(byTitle.conversations[0].matchSource, "title");
+
+  const byStatus = listAgyConversations(process.cwd(), { env, status: "active" });
+  assert.equal(byStatus.matched, 1);
+  assert.equal(byStatus.conversations[0].id, "33333333-3333-4333-8333-333333333333");
+
+  const shallowMiss = listAgyConversations(process.cwd(), { env, query: "hidden-quantum-cache" });
+  assert.equal(shallowMiss.matched, 0);
+
+  const deepHit = listAgyConversations(process.cwd(), { env, query: "hidden-quantum-cache", deep: true });
+  assert.equal(deepHit.matched, 1);
+  assert.equal(deepHit.conversations[0].id, "22222222-2222-4222-8222-222222222222");
+  assert.equal(deepHit.conversations[0].matchSource, "transcript");
+  assert.match(deepHit.conversations[0].snippet, /hidden-quantum-cache/);
+});
+
+test("runHeadlessAgent streams conversation_id from init and live tool step progress", async () => {
+  const { env } = fakeAgy();
+  const cwd = makeTempDir();
+  const events = [];
+
+  const result = await runHeadlessAgent(cwd, {
+    prompt: "inspect src/app.js",
+    env,
+    readOnly: true,
+    onProgress: (event) => events.push(event)
+  });
+
+  assert.equal(result.status, 0);
+  const ready = events.find((e) => typeof e?.message === "string" && e.message.startsWith("Session ready"));
+  assert.ok(ready, `expected Session ready progress event: ${JSON.stringify(events)}`);
+  assert.equal(ready.threadId, result.threadId);
+  const toolEvent = events.find((e) => typeof e?.message === "string" && e.message.includes("view_file"));
+  assert.ok(toolEvent, `expected live tool progress event: ${JSON.stringify(events)}`);
+  assert.equal(toolEvent.phase, "investigating");
+});
+
+test("runHeadlessAgent falls back gracefully when an older agy rejects --settings", async () => {
+  const { env } = fakeAgy("legacy-no-settings");
+  const cwd = makeTempDir();
+
+  const result = await runHeadlessAgent(cwd, {
+    prompt: "audit on legacy agy",
+    env,
+    readOnly: true
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(!result.args.includes("--settings"), result.args.join(" "));
+  assert.match(result.finalMessage, /Handled the requested task/);
+});
+
+test("runHeadlessAgent forwards repeatable addDirs and optional agent/project/remoteAgent flags", async () => {
+  const { env } = fakeAgy();
+  const cwd = makeTempDir();
+  const extraDir = makeTempDir();
+
+  const result = await runHeadlessAgent(cwd, {
+    prompt: "compare repos",
+    env,
+    readOnly: true,
+    addDirs: [extraDir, cwd],
+    agent: "architect",
+    project: "proj-42",
+    remoteAgent: true
+  });
+
+  assert.equal(result.status, 0);
+  const addDirs = [];
+  for (let i = 0; i < result.args.length; i += 1) {
+    if (result.args[i] === "--add-dir") {
+      addDirs.push(result.args[i + 1]);
+    }
+  }
+  assert.equal(addDirs.length, 2, `expected deduplicated addDirs, got ${JSON.stringify(addDirs)}`);
+  assert.equal(valueOf(result.args, "--agent"), "architect");
+  assert.equal(valueOf(result.args, "--project"), "proj-42");
+  assert.ok(result.args.includes("--remote-agent"));
+});
+
+test("getAgyUsage and listAgyAgents parse structured CLI outputs", () => {
+  const { env } = fakeAgy();
+
+  const usage = getAgyUsage(process.cwd(), { env });
+  assert.equal(usage.groups.length, 1);
+  assert.equal(usage.groups[0].name, "Gemini Models");
+  assert.equal(usage.groups[0].buckets[0].remainingPercent, 93);
+
+  const textUsage = parseUsageOutput("Gemini Models\tWeekly Limit Remaining\t88%\t2026-12-13T03:18:37Z\n");
+  assert.equal(textUsage.groups[0].buckets[0].remainingPercent, 88);
+
+  const agents = listAgyAgents(process.cwd(), { env });
+  assert.equal(agents.total, 2);
+  assert.equal(agents.agents[0].name, "reviewer");
+  assert.deepEqual(parseAgentsOutput("No agents defined.\n"), []);
 });

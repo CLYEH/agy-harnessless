@@ -19,4 +19,5 @@ If agy is already installed:
 
 Output rules:
 - Present the final check output to the user.
+- Preserve every item in `nextSteps` verbatim (including Node-on-PATH or Windows `.cmd`/`.bat` shim warnings when reported).
 - If agy is installed but not authenticated, preserve the guidance to authenticate (run `agy` interactively once and complete login; SSH sessions print an authorization URL. Then verify with `agy models`).

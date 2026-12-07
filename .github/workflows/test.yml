@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        node: [18, 20, 22]
+        node: [18, 20, 22, 24]
 
     steps:
       - name: Checkout
@@ -37,6 +37,9 @@ jobs:
 
       # No dependencies: package.json has no "dependencies"/"devDependencies" and the plugin is
       # Node stdlib only, so there is deliberately no npm install step here.
+      - name: Validate manifests and syntax
+        run: npm run validate
+
       - name: Run tests
         run: npm test
         timeout-minutes: 20

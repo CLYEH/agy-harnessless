@@ -12,13 +12,23 @@ export function writeExecutable(filePath, source) {
   fs.writeFileSync(filePath, source, { encoding: "utf8", mode: 0o755 });
 }
 
+const DIRECT_WIN32_COMMANDS = new Set(["git", "tasklist", "taskkill", "ps"]);
+
 export function run(command, args, options = {}) {
-  return spawnSync(command, args, {
+  // Resolve bare `node` to process.execPath and direct executables with shell:false
+  // so Node 24+ never emits DEP0190 deprecation noise during `npm test`.
+  const resolvedCommand = command === "node" ? process.execPath : command;
+  const defaultShell =
+    process.platform === "win32" &&
+    !path.isAbsolute(resolvedCommand) &&
+    !DIRECT_WIN32_COMMANDS.has(resolvedCommand.toLowerCase());
+
+  return spawnSync(resolvedCommand, args, {
     cwd: options.cwd,
     env: options.env,
     encoding: "utf8",
     input: options.input,
-    shell: options.shell ?? (process.platform === "win32" && !path.isAbsolute(command)),
+    shell: options.shell ?? defaultShell,
     windowsHide: true
   });
 }

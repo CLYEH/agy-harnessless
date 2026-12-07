@@ -70,7 +70,8 @@ test("plugin surfaces use /agy names and the agy binary, with no upstream names 
   assert.match(review, /The bridge script parses `--wait` and `--background`/);
   assert.match(review, /\(Recommended\)/);
   assert.match(review, /--model <model>/);
-  assert.match(review, /--effort <low\|medium\|high>/);
+  assert.match(review, /--effort <low\|medium\|high\|xhigh\|max>/);
+  assert.match(review, /--add-dir <dir>/);
   // Why: review must advertise the read-only boundary it actually runs under. If this text ever
   // says something weaker than plan mode, a "review" could start editing the repository.
   assert.match(review, /--mode plan/);
@@ -81,7 +82,8 @@ test("plugin surfaces use /agy names and the agy binary, with no upstream names 
   assert.match(critique, /uses the same review target selection as `\/agy:review`/i);
   assert.match(critique, /can still take extra focus text after the flags/i);
   assert.match(critique, /--model <model>/);
-  assert.match(critique, /--effort <low\|medium\|high>/);
+  assert.match(critique, /--effort <low\|medium\|high\|xhigh\|max>/);
+  assert.match(critique, /--add-dir <dir>/);
 
   const delegate = read("commands/delegate.md");
   assert.match(delegate, /subagent_type: "agy:agy-delegate"/);
@@ -126,10 +128,13 @@ test("plugin surfaces use /agy names and the agy binary, with no upstream names 
   assert.match(readme, /### `\/agy:show`/);
   assert.match(readme, /### `\/agy:stop`/);
   assert.match(readme, /plugin install agy@antigravity-cli/);
+  assert.match(readme, /codex plugin marketplace add CLYEH\/agy-harnessless/);
+  assert.match(readme, /codex plugin add agy@antigravity-cli/);
   assert.match(readme, /AGY_BINARY/);
   assert.match(readme, /AGY_PRINT_TIMEOUT/);
+  assert.match(readme, /AGY_PLUGIN_DATA/);
   assert.match(readme, /CLAUDE_CONFIG_DIR/);
-  assert.doesNotMatch(readme, /\bcodex\b/i);
+  assert.doesNotMatch(readme, /codex-companion|openai-codex|\/codex:/i);
   assert.doesNotMatch(readme, /review-gate|enable-review-gate/i);
 });
 

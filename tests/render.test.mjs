@@ -109,3 +109,65 @@ test("renderStatusReport renders an active run whose conversation id is not know
   assert.doesNotMatch(output, /agy --conversation/);
   assert.doesNotMatch(output, /\bnull\b|\bundefined\b/);
 });
+
+test("renderStoredJobResult preserves read-only modification warnings for non-structured runs", () => {
+  const fromRendered = renderStoredJobResult(
+    {
+      id: "run-rogue-1",
+      status: "completed",
+      title: "Antigravity Delegate",
+      jobClass: "task",
+      threadId: "thr_rogue",
+      unexpectedChanges: ["rogue.txt"]
+    },
+    {
+      threadId: "thr_rogue",
+      unexpectedChanges: ["rogue.txt"],
+      rendered:
+        "Warning: this read-only run modified files:\nSomething else may have written them during the run; check git diff before trusting the result.\n- rogue.txt\n\nHandled the requested task.\n",
+      result: { rawOutput: "Handled the requested task." }
+    }
+  );
+  assert.match(fromRendered, /Warning: this read-only run modified files:/);
+  assert.match(fromRendered, /- rogue\.txt/);
+  assert.match(fromRendered, /Handled the requested task\./);
+  assert.match(fromRendered, /agy --conversation thr_rogue/);
+
+  // Even if storedJob.rendered is absent, unexpectedChanges must still synthesize the warning.
+  const fromRawFallback = renderStoredJobResult(
+    {
+      id: "run-rogue-2",
+      status: "completed",
+      title: "Antigravity Delegate",
+      jobClass: "task",
+      threadId: null,
+      unexpectedChanges: ["secret.txt"]
+    },
+    {
+      threadId: null,
+      unexpectedChanges: ["secret.txt"],
+      result: { rawOutput: "Handled the requested task." }
+    }
+  );
+  assert.match(fromRawFallback, /Warning: this read-only run modified files:/);
+  assert.match(fromRawFallback, /- secret\.txt/);
+});
+
+test("renderStoredJobResult preserves failure diagnostics from rendered output on failed runs", () => {
+  const output = renderStoredJobResult(
+    {
+      id: "run-failed-resume",
+      status: "failed",
+      title: "Antigravity Resume",
+      jobClass: "task",
+      threadId: null
+    },
+    {
+      threadId: null,
+      rendered: "Conversation old-id was not found; agy started new-id instead.\n\nHandled the requested task.\n",
+      result: { rawOutput: "Handled the requested task." }
+    }
+  );
+  assert.match(output, /Conversation old-id was not found/);
+  assert.match(output, /Handled the requested task\./);
+});

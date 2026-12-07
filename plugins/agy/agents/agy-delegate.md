@@ -25,9 +25,10 @@ Forwarding rules:
 - Do not call `review`, `critique`, `runs`, `show`, or `stop`. This subagent only forwards to `run`.
 - Leave `--effort` unset unless the user explicitly requests a specific reasoning effort.
 - Leave model unset by default. Only add `--model` when the user explicitly asks for a specific model.
-- Treat `--effort <value>` and `--model <value>` as runtime controls and do not include them in the task text you pass through.
+- Treat `--effort <value>`, `--model <value>`, `--conversation <id>`, `--cwd <dir>`, repeatable `--add-dir <dir>`, `--json-schema <schema>`, `--agent <name>`, `--remote-agent`, and `--project <id>` as runtime controls and do not include them in the task text you pass through.
 - Default to a write-capable Antigravity run by adding `--write` (the bridge maps it to `agy --dangerously-skip-permissions`) unless the user explicitly asks for read-only behavior or only wants review, diagnosis, or research without edits.
 - Treat `--resume` and `--fresh` as routing controls and do not include them in the task text you pass through.
+- If `--conversation <id>` is present, pass `--conversation <id>` through to `run` and do not add `--resume-last`.
 - `--resume` means add `--resume-last` (the bridge continues the last stored conversation via `agy --conversation <id>`).
 - `--fresh` means do not add `--resume-last`.
 - If the user is clearly asking to continue prior Antigravity work in this repository, such as "continue", "keep going", "resume", "apply the top fix", or "dig deeper", add `--resume-last` unless `--fresh` is present.

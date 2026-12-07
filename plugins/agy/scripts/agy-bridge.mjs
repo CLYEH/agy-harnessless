@@ -21,8 +21,13 @@ import {
   findBinaryOnPath,
   getAgyAuthStatus,
   getAgyAvailability,
+  getAgyUsage,
+  listAgyAgents,
+  listAgyConversations,
+  listAgyModels,
   parseStructuredOutput,
   readOutputSchema,
+  resolveAgyCommand,
   runHeadlessAgent,
   runTransfer,
   schemaInstructionsFromPath
@@ -62,34 +67,105 @@ import {
 } from "./lib/tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 import {
+  formatUnexpectedChangesWarning,
+  renderAgentsReport,
   renderCancelReport,
+  renderConversationsReport,
   renderJobStatusReport,
+  renderModelsReport,
   renderNativeReviewResult,
   renderReviewResult,
   renderSetupReport,
   renderStatusReport,
   renderStoredJobResult,
-  renderTaskResult
+  renderTaskResult,
+  renderUsageReport
 } from "./lib/render.mjs";
 
 const ROOT_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const REVIEW_SCHEMA = path.join(ROOT_DIR, "schemas", "review-output.schema.json");
 const DEFAULT_STATUS_WAIT_TIMEOUT_MS = 240000;
 const DEFAULT_STATUS_POLL_INTERVAL_MS = 2000;
-const VALID_REASONING_EFFORTS = new Set(["low", "medium", "high"]);
+const VALID_REASONING_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 
-function printUsage() {
+const SUBCOMMAND_USAGE = {
+  check: "node scripts/agy-bridge.mjs check [--cwd <dir>] [--json]",
+  usage: "node scripts/agy-bridge.mjs usage [--cwd <dir>] [--json]",
+  models: "node scripts/agy-bridge.mjs models [--query <text>] [--cwd <dir>] [--json] [query]",
+  agents: "node scripts/agy-bridge.mjs agents [--cwd <dir>] [--json]",
+  conversations:
+    "node scripts/agy-bridge.mjs conversations [--query <text>] [--deep] [--status <active|idle>] [--limit <n>|--all] [--cwd <dir>] [--json] [query]",
+  review:
+    "node scripts/agy-bridge.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [--effort <low|medium|high|xhigh|max>] [--add-dir <dir>...] [--cwd <dir>] [--json]",
+  critique:
+    "node scripts/agy-bridge.mjs critique [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [--effort <low|medium|high|xhigh|max>] [--add-dir <dir>...] [--cwd <dir>] [--json] [focus text]",
+  run:
+    "node scripts/agy-bridge.mjs run [--background|--wait] [--write] [--conversation <id>|--resume-last|--resume|--fresh] [--model <model>] [--effort <low|medium|high|xhigh|max>] [--add-dir <dir>...] [--json-schema <json-or-file>] [--agent <name>] [--remote-agent] [--project <id-or-name>] [--prompt-file <path>] [--cwd <dir>] [--json] [prompt]",
+  import:
+    "node scripts/agy-bridge.mjs import [--source <claude-jsonl>] [--model <model>] [--effort <low|medium|high|xhigh|max>] [--cwd <dir>] [--json]",
+  runs:
+    "node scripts/agy-bridge.mjs runs [run-id] [--wait] [--timeout-ms <ms>] [--all] [--cwd <dir>] [--json]",
+  show: "node scripts/agy-bridge.mjs show [run-id] [--cwd <dir>] [--json]",
+  stop: "node scripts/agy-bridge.mjs stop [run-id] [--cwd <dir>] [--json]",
+  "run-resume-candidate": "node scripts/agy-bridge.mjs run-resume-candidate [--cwd <dir>] [--json]"
+};
+
+function readPluginVersion() {
+  const manifestPath = path.join(ROOT_DIR, ".claude-plugin", "plugin.json");
+  try {
+    const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    if (typeof parsed?.version === "string" && parsed.version.trim()) {
+      return parsed.version.trim();
+    }
+  } catch {
+  }
+  return "unknown";
+}
+
+const FREEFORM_PROMPT_SUBCOMMANDS = new Set(["run", "critique"]);
+
+function hasHelpFlag(subcommand, argv) {
+  const tokens = normalizeArgv(argv);
+  if (tokens.length === 0) {
+    return false;
+  }
+  if (FREEFORM_PROMPT_SUBCOMMANDS.has(subcommand)) {
+    return tokens[0] === "--help" || tokens[0] === "-h";
+  }
+  for (const token of tokens) {
+    if (token === "--") {
+      return false;
+    }
+    if (token === "--help" || token === "-h") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function printUsage(subcommand = null) {
+  if (subcommand && Object.prototype.hasOwnProperty.call(SUBCOMMAND_USAGE, subcommand)) {
+    console.log(["Usage:", `  ${SUBCOMMAND_USAGE[subcommand]}`].join("\n"));
+    return;
+  }
+
   console.log(
     [
       "Usage:",
-      "  node scripts/agy-bridge.mjs check [--json]",
-      "  node scripts/agy-bridge.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [--effort <low|medium|high>]",
-      "  node scripts/agy-bridge.mjs critique [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [--effort <low|medium|high>] [focus text]",
-      "  node scripts/agy-bridge.mjs run [--background] [--write] [--resume-last|--resume|--fresh] [--model <model>] [--effort <low|medium|high>] [prompt]",
-      "  node scripts/agy-bridge.mjs import [--source <claude-jsonl>] [--json]",
-      "  node scripts/agy-bridge.mjs runs [run-id] [--all] [--json]",
-      "  node scripts/agy-bridge.mjs show [run-id] [--json]",
-      "  node scripts/agy-bridge.mjs stop [run-id] [--json]"
+      `  ${SUBCOMMAND_USAGE.check}`,
+      `  ${SUBCOMMAND_USAGE.usage}`,
+      `  ${SUBCOMMAND_USAGE.models}`,
+      `  ${SUBCOMMAND_USAGE.agents}`,
+      `  ${SUBCOMMAND_USAGE.conversations}`,
+      `  ${SUBCOMMAND_USAGE.review}`,
+      `  ${SUBCOMMAND_USAGE.critique}`,
+      `  ${SUBCOMMAND_USAGE.run}`,
+      `  ${SUBCOMMAND_USAGE.import}`,
+      `  ${SUBCOMMAND_USAGE.runs}`,
+      `  ${SUBCOMMAND_USAGE.show}`,
+      `  ${SUBCOMMAND_USAGE.stop}`,
+      "  node scripts/agy-bridge.mjs --version",
+      "  node scripts/agy-bridge.mjs help [subcommand]"
     ].join("\n")
   );
 }
@@ -116,10 +192,51 @@ function normalizeReasoningEffort(effort) {
   }
   if (!VALID_REASONING_EFFORTS.has(normalized)) {
     throw new Error(
-      `Unsupported reasoning effort "${effort}". Use one of: low, medium, high.`
+      `Unsupported reasoning effort "${effort}". Use one of: low, medium, high, xhigh, max.`
     );
   }
   return normalized;
+}
+
+function resolveAddDirOptions(cwd, rawDirs) {
+  if (!Array.isArray(rawDirs) || rawDirs.length === 0) {
+    return [];
+  }
+  return rawDirs
+    .map((dir) => String(dir ?? "").trim())
+    .filter(Boolean)
+    .map((dir) => path.resolve(cwd, dir));
+}
+
+function resolveJsonSchemaOption(cwd, rawSchema) {
+  if (rawSchema == null) {
+    return null;
+  }
+  const trimmed = String(rawSchema).trim();
+  if (!trimmed) {
+    throw new Error("--json-schema requires a JSON object string or path to a JSON schema file.");
+  }
+  if (trimmed.startsWith("{")) {
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (error) {
+      throw new Error(`Invalid inline --json-schema JSON: ${error.message}`);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("--json-schema must be a JSON object.");
+    }
+    return parsed;
+  }
+  const schemaPath = path.resolve(cwd, trimmed);
+  if (!fs.existsSync(schemaPath)) {
+    throw new Error(`JSON schema file not found: ${schemaPath}`);
+  }
+  const parsed = readOutputSchema(schemaPath);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`JSON schema file must contain a JSON object: ${schemaPath}`);
+  }
+  return parsed;
 }
 
 function normalizeArgv(argv) {
@@ -198,13 +315,34 @@ async function buildCheckReport(cwd, actionsTaken = []) {
       ? `${nodeVersion.detail} (on PATH)`
       : `${nodeVersion.detail} (WARNING: 'node' not found on PATH; hooks will fail)`
   };
-  const agyStatus = getAgyAvailability(cwd);
+  const rawAgyStatus = getAgyAvailability(cwd);
+  const resolvedAgy = rawAgyStatus.available
+    ? resolveAgyCommand(process.env, rawAgyStatus.binary)
+    : null;
+  const usesCmdShim = Boolean(resolvedAgy && resolvedAgy.shell === true);
+  const agyStatus = usesCmdShim
+    ? {
+        ...rawAgyStatus,
+        shimWarning: true,
+        detail: `${rawAgyStatus.detail} (WARNING: .cmd/.bat shim cannot be used for headless runs; set AGY_BINARY to the real agy executable)`
+      }
+    : rawAgyStatus;
   const authStatus = getAgyAuthStatus(cwd);
 
   const nextSteps = [];
+  if (!nodeStatus.onPath) {
+    nextSteps.push(
+      "Add Node.js (>= 18.18) to your PATH so plugin hooks and scripts can launch `node` by name."
+    );
+  }
   if (!agyStatus.available) {
     nextSteps.push(
       "Install the Antigravity CLI: macOS/Linux `curl -fsSL https://antigravity.google/cli/install.sh | bash`, Windows PowerShell `irm https://antigravity.google/cli/install.ps1 | iex`, then ensure `agy` is on PATH (or set AGY_BINARY)."
+    );
+  }
+  if (usesCmdShim) {
+    nextSteps.push(
+      "Set AGY_BINARY to the real `agy` executable (for example `agy.exe`) instead of a `.cmd`/`.bat` shim."
     );
   }
   if (agyStatus.available && !authStatus.loggedIn) {
@@ -213,7 +351,12 @@ async function buildCheckReport(cwd, actionsTaken = []) {
   }
 
   return {
-    ready: nodeStatus.available && nodeStatus.onPath && agyStatus.available && authStatus.loggedIn,
+    ready:
+      nodeStatus.available &&
+      nodeStatus.onPath &&
+      agyStatus.available &&
+      !usesCmdShim &&
+      authStatus.loggedIn,
     node: nodeStatus,
     agy: agyStatus,
     auth: authStatus,
@@ -232,6 +375,65 @@ async function handleCheck(argv) {
   const cwd = resolveCommandCwd(options);
   const finalReport = await buildCheckReport(cwd, []);
   outputResult(options.json ? finalReport : renderSetupReport(finalReport), options.json);
+}
+
+function handleModels(argv) {
+  const { options, positionals } = parseCommandInput(argv, {
+    valueOptions: ["cwd", "query"],
+    booleanOptions: ["json"],
+    aliasMap: {
+      q: "query"
+    }
+  });
+
+  const cwd = resolveCommandCwd(options);
+  const query = options.query ?? positionals.join(" ").trim();
+  const report = listAgyModels(cwd, { query });
+  outputCommandResult(report, renderModelsReport(report), options.json);
+}
+
+function handleUsage(argv) {
+  const { options } = parseCommandInput(argv, {
+    valueOptions: ["cwd"],
+    booleanOptions: ["json"]
+  });
+
+  const cwd = resolveCommandCwd(options);
+  const report = getAgyUsage(cwd);
+  outputCommandResult(report, renderUsageReport(report), options.json);
+}
+
+function handleAgents(argv) {
+  const { options } = parseCommandInput(argv, {
+    valueOptions: ["cwd"],
+    booleanOptions: ["json"]
+  });
+
+  const cwd = resolveCommandCwd(options);
+  const report = listAgyAgents(cwd);
+  outputCommandResult(report, renderAgentsReport(report), options.json);
+}
+
+function handleConversations(argv) {
+  const { options, positionals } = parseCommandInput(argv, {
+    valueOptions: ["cwd", "query", "limit", "status"],
+    booleanOptions: ["json", "deep", "all"],
+    aliasMap: {
+      q: "query",
+      n: "limit"
+    }
+  });
+
+  const cwd = resolveCommandCwd(options);
+  const query = options.query ?? positionals.join(" ").trim();
+  const limit = options.all ? 0 : options.limit;
+  const report = listAgyConversations(cwd, {
+    query,
+    deep: Boolean(options.deep),
+    status: options.status,
+    limit
+  });
+  outputCommandResult(report, renderConversationsReport(report), options.json);
 }
 
 function buildCritiquePrompt(context, focusText) {
@@ -391,15 +593,7 @@ function applyUnexpectedChanges(execution, changedPaths) {
     return execution;
   }
 
-  const warning = [
-    "Warning: this read-only run modified files:",
-    // Detection compares the whole working tree, so a concurrent editor, watcher or second
-    // delegate lands in this list too. Point the user at the diff instead of at a verdict.
-    "Something else may have written them during the run; check git diff before trusting the result.",
-    ...changedPaths.map((changedPath) => `- ${changedPath}`),
-    "",
-    ""
-  ].join("\n");
+  const warning = formatUnexpectedChangesWarning(changedPaths);
 
   return {
     ...execution,
@@ -445,10 +639,12 @@ async function executeReviewRun(request) {
   const snapshotBefore = collectWorkingTreeSnapshot(context.repoRoot);
   const result = await runHeadlessAgent(context.repoRoot, {
     prompt,
-    // Headless runs have no user to click Approve. `--mode plan --sandbox` and the read-only
-    // preamble only bias the model — agy does not enforce read-only — so the run is followed by
-    // change detection against the snapshot above, and any writes are reported to the user.
+    // Headless runs have no user to click Approve. On agy 1.5+, `--settings` enforces
+    // ephemeral `write_file(*)` / `edit_file(*)` deny rules at the harness layer alongside
+    // `--mode plan --sandbox`, the READ-ONLY preamble, and post-run change detection.
     readOnly: true,
+    reviewMode: true,
+    addDirs: request.addDirs,
     model: request.model,
     effort: request.effort,
     jsonSchema: structured ? readOutputSchema(REVIEW_SCHEMA) : undefined,
@@ -555,13 +751,14 @@ async function executeTaskRun(request) {
   const workspaceRoot = resolveWorkspaceRoot(request.cwd);
   ensureAgyAvailable(request.cwd);
 
+  const explicitConversationId = request.conversationId ? String(request.conversationId).trim() : null;
   const taskMetadata = buildTaskRunMetadata({
     prompt: request.prompt,
-    resumeLast: request.resumeLast
+    resumeLast: Boolean(request.resumeLast || explicitConversationId)
   });
 
-  let resumeSessionId = null;
-  if (request.resumeLast) {
+  let resumeSessionId = explicitConversationId;
+  if (!resumeSessionId && request.resumeLast) {
     const latestThread = await resolveLatestTrackedTaskThread(workspaceRoot, {
       excludeJobId: request.jobId
     });
@@ -572,7 +769,7 @@ async function executeTaskRun(request) {
   }
 
   if (!request.prompt && !resumeSessionId) {
-    throw new Error("Provide a prompt, a prompt file, piped stdin, or use --resume-last.");
+    throw new Error("Provide a prompt, a prompt file, piped stdin, --conversation <id>, or --resume-last.");
   }
 
   const prompt = String(request.prompt ?? "").trim() || (resumeSessionId ? DEFAULT_CONTINUE_PROMPT : "");
@@ -584,12 +781,18 @@ async function executeTaskRun(request) {
   const result = await runHeadlessAgent(workspaceRoot, {
     prompt,
     resumeSessionId,
+    addDirs: request.addDirs,
+    jsonSchema: request.jsonSchema,
     model: request.model,
     effort: request.effort,
+    agent: request.agent,
+    project: request.project,
+    remoteAgent: request.remoteAgent,
     // Headless runs have no user to click Approve, so the run kind decides the flags, not the
     // prompt. A write delegate auto-approves every tool call
-    // (`--dangerously-skip-permissions`); a read-only delegate runs in plan mode with the
-    // read-only preamble, which is a model-level instruction rather than a boundary.
+    // (`--dangerously-skip-permissions`); a read-only delegate layers ephemeral `--settings`
+    // deny rules (agy 1.5+), `--mode plan --sandbox`, the read-only preamble, and post-run
+    // change detection.
     write,
     readOnly: !write,
     onProgress: request.onProgress
@@ -600,9 +803,30 @@ async function executeTaskRun(request) {
 
   const rawOutput = typeof result.finalMessage === "string" ? result.finalMessage : "";
   const failureMessage = result.status === 0 ? "" : result.stderr || "";
+
+  let structuredOutput = null;
+  let parseError = null;
+  let renderedRawOutput = rawOutput;
+  if (request.jsonSchema) {
+    if (result.structuredOutput) {
+      structuredOutput = result.structuredOutput;
+      renderedRawOutput = JSON.stringify(structuredOutput, null, 2);
+    } else {
+      const parsed = parseStructuredOutput(rawOutput, {
+        status: result.status,
+        failureMessage
+      });
+      structuredOutput = parsed.parsed;
+      parseError = parsed.parseError;
+      if (structuredOutput) {
+        renderedRawOutput = JSON.stringify(structuredOutput, null, 2);
+      }
+    }
+  }
+
   const rendered = renderTaskResult(
     {
-      rawOutput,
+      rawOutput: renderedRawOutput,
       failureMessage
     },
     {
@@ -614,7 +838,8 @@ async function executeTaskRun(request) {
   const payload = {
     status: result.status,
     threadId: result.threadId,
-    rawOutput
+    rawOutput,
+    ...(request.jsonSchema ? { structuredOutput, parseError } : {})
   };
 
   return applyUnexpectedChanges(
@@ -691,7 +916,21 @@ function buildTaskJob(workspaceRoot, taskMetadata, write) {
   });
 }
 
-function buildTaskRequest({ cwd, model, effort, prompt, write, resumeLast, jobId }) {
+function buildTaskRequest({
+  cwd,
+  model,
+  effort,
+  prompt,
+  write,
+  resumeLast,
+  conversationId,
+  addDirs,
+  jsonSchema,
+  agent,
+  project,
+  remoteAgent,
+  jobId
+}) {
   return {
     cwd,
     model,
@@ -699,6 +938,12 @@ function buildTaskRequest({ cwd, model, effort, prompt, write, resumeLast, jobId
     prompt,
     write,
     resumeLast,
+    conversationId: conversationId ?? null,
+    addDirs: addDirs ?? [],
+    jsonSchema: jsonSchema ?? null,
+    agent: agent ?? null,
+    project: project ?? null,
+    remoteAgent: Boolean(remoteAgent),
     jobId
   };
 }
@@ -728,7 +973,11 @@ async function executeTransfer(cwd, options = {}) {
   // replayed as the opening prompt of a new conversation. Tool outputs are not
   // replayed.
   const snapshotBefore = collectWorkingTreeSnapshot(cwd);
-  const result = await runTransfer(cwd, { sourcePath });
+  const result = await runTransfer(cwd, {
+    sourcePath,
+    model: options.model,
+    effort: options.effort
+  });
   // The transfer is read-only, and read-only is not enforced by agy.
   const unexpectedChanges = diffWorkingTreeSnapshots(snapshotBefore, collectWorkingTreeSnapshot(cwd), cwd);
   const payload = {
@@ -760,9 +1009,9 @@ function readTaskPrompt(cwd, options, positionals) {
   return positionalPrompt || readStdinIfPiped();
 }
 
-function requireTaskRequest(prompt, resumeLast) {
-  if (!prompt && !resumeLast) {
-    throw new Error("Provide a prompt, a prompt file, piped stdin, or use --resume-last.");
+function requireTaskRequest(prompt, isResume) {
+  if (!prompt && !isResume) {
+    throw new Error("Provide a prompt, a prompt file, piped stdin, --conversation <id>, or --resume-last.");
   }
 }
 
@@ -841,6 +1090,7 @@ export function enqueueBackgroundJob(cwd, job, request, options = {}) {
 async function handleReviewCommand(argv, config) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["base", "scope", "model", "effort", "cwd"],
+    multiValueOptions: ["add-dir"],
     booleanOptions: ["json", "background", "wait"],
     aliasMap: {
       m: "model"
@@ -851,6 +1101,7 @@ async function handleReviewCommand(argv, config) {
   const workspaceRoot = resolveCommandWorkspace(options);
   const model = options.model ? String(options.model).trim() : null;
   const effort = normalizeReasoningEffort(options.effort);
+  const addDirs = resolveAddDirOptions(cwd, options["add-dir"]);
   const focusText = positionals.join(" ").trim();
   const target = resolveReviewTarget(cwd, {
     base: options.base,
@@ -874,6 +1125,7 @@ async function handleReviewCommand(argv, config) {
     scope: options.scope,
     model,
     effort,
+    addDirs,
     focusText,
     reviewName: config.reviewName
   };
@@ -898,10 +1150,12 @@ async function handleReview(argv) {
 
 async function handleTask(argv) {
   const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["model", "effort", "cwd", "prompt-file"],
-    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background"],
+    valueOptions: ["model", "effort", "cwd", "prompt-file", "conversation", "json-schema", "agent", "project"],
+    multiValueOptions: ["add-dir"],
+    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background", "wait", "remote-agent"],
     aliasMap: {
-      m: "model"
+      m: "model",
+      r: "conversation"
     }
   });
 
@@ -909,22 +1163,38 @@ async function handleTask(argv) {
   const workspaceRoot = resolveCommandWorkspace(options);
   const model = options.model ? String(options.model).trim() : null;
   const effort = normalizeReasoningEffort(options.effort);
+  const addDirs = resolveAddDirOptions(cwd, options["add-dir"]);
+  const jsonSchema = resolveJsonSchemaOption(cwd, options["json-schema"]);
+  const agent = options.agent ? String(options.agent).trim() : null;
+  const project = options.project ? String(options.project).trim() : null;
+  const remoteAgent = Boolean(options["remote-agent"]);
   const prompt = readTaskPrompt(cwd, options, positionals);
 
+  const conversationId = options.conversation ? String(options.conversation).trim() : null;
+  if (options.conversation !== undefined && !conversationId) {
+    throw new Error("--conversation requires a non-empty conversation ID.");
+  }
   const resumeLast = Boolean(options["resume-last"] || options.resume);
   const fresh = Boolean(options.fresh);
-  if (resumeLast && fresh) {
-    throw new Error("Choose either --resume/--resume-last or --fresh.");
+  const resumeModeCount = [Boolean(conversationId), resumeLast, fresh].filter(Boolean).length;
+  if (resumeModeCount > 1) {
+    throw new Error("Choose only one of --conversation <id>, --resume/--resume-last, or --fresh.");
   }
   const write = Boolean(options.write);
   const taskMetadata = buildTaskRunMetadata({
     prompt,
-    resumeLast
+    resumeLast: Boolean(resumeLast || conversationId)
   });
 
-  if (options.background) {
+  if (options.background && !options.wait) {
     ensureAgyAvailable(cwd);
-    requireTaskRequest(prompt, resumeLast);
+    requireTaskRequest(prompt, Boolean(resumeLast || conversationId));
+    if (resumeLast) {
+      const latestThread = await resolveLatestTrackedTaskThread(workspaceRoot);
+      if (!latestThread) {
+        throw new Error("No previous Antigravity delegate session was found for this repository.");
+      }
+    }
 
     const job = buildTaskJob(workspaceRoot, taskMetadata, write);
     const request = {
@@ -936,6 +1206,12 @@ async function handleTask(argv) {
         prompt,
         write,
         resumeLast,
+        conversationId,
+        addDirs,
+        jsonSchema,
+        agent,
+        project,
+        remoteAgent,
         jobId: job.id
       })
     };
@@ -955,6 +1231,12 @@ async function handleTask(argv) {
         prompt,
         write,
         resumeLast,
+        conversationId,
+        addDirs,
+        jsonSchema,
+        agent,
+        project,
+        remoteAgent,
         jobId: job.id,
         onProgress: progress
       }),
@@ -964,13 +1246,20 @@ async function handleTask(argv) {
 
 async function handleTransfer(argv) {
   const { options } = parseCommandInput(argv, {
-    valueOptions: ["cwd", "source"],
-    booleanOptions: ["json"]
+    valueOptions: ["cwd", "source", "model", "effort"],
+    booleanOptions: ["json"],
+    aliasMap: {
+      m: "model"
+    }
   });
 
   const cwd = resolveCommandCwd(options);
+  const model = options.model ? String(options.model).trim() : null;
+  const effort = normalizeReasoningEffort(options.effort);
   const { payload, rendered } = await executeTransfer(cwd, {
-    source: options.source
+    source: options.source,
+    model,
+    effort
   });
   outputCommandResult(payload, rendered, options.json);
 }
@@ -1214,14 +1503,34 @@ async function handleCancel(argv) {
 
 async function main() {
   const [subcommand, ...argv] = process.argv.slice(2);
-  if (!subcommand || subcommand === "help" || subcommand === "--help") {
-    printUsage();
+  if (!subcommand || subcommand === "help" || subcommand === "--help" || subcommand === "-h") {
+    printUsage(subcommand === "help" ? argv[0] ?? null : null);
+    return;
+  }
+  if (subcommand === "--version" || subcommand === "-v") {
+    console.log(readPluginVersion());
+    return;
+  }
+  if (Object.prototype.hasOwnProperty.call(SUBCOMMAND_USAGE, subcommand) && hasHelpFlag(subcommand, argv)) {
+    printUsage(subcommand);
     return;
   }
 
   switch (subcommand) {
     case "check":
       await handleCheck(argv);
+      break;
+    case "usage":
+      handleUsage(argv);
+      break;
+    case "models":
+      handleModels(argv);
+      break;
+    case "agents":
+      handleAgents(argv);
+      break;
+    case "conversations":
+      handleConversations(argv);
       break;
     case "review":
       await handleReview(argv);
@@ -1253,12 +1562,15 @@ async function main() {
       await handleCancel(argv);
       break;
     default:
-      throw new Error(`Unknown subcommand: ${subcommand}`);
+      throw new Error(
+        `Unknown subcommand: ${subcommand}. Run with --help to see available subcommands.`
+      );
   }
 }
 
 const isMain =
-  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  Boolean(process.argv[1]) &&
+  canonicalPath(process.argv[1]) === canonicalPath(fileURLToPath(import.meta.url));
 
 if (isMain) {
   main().catch((error) => {

@@ -392,15 +392,40 @@ export function renderJobStatusReport(job) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
+export function formatUnexpectedChangesWarning(changedPaths) {
+  if (!Array.isArray(changedPaths) || changedPaths.length === 0) {
+    return "";
+  }
+  return [
+    "Warning: this read-only run modified files:",
+    // Detection compares the whole working tree, so a concurrent editor, watcher or second
+    // delegate lands in this list too. Point the user at the diff instead of at a verdict.
+    "Something else may have written them during the run; check git diff before trusting the result.",
+    ...changedPaths.map((changedPath) => `- ${changedPath}`),
+    "",
+    ""
+  ].join("\n");
+}
+
+function appendConversationFooter(output, threadId, resumeCommand) {
+  const normalized = output.endsWith("\n") ? output : `${output}\n`;
+  if (!threadId) {
+    return normalized;
+  }
+  return `${normalized}\nAntigravity conversation ID: ${threadId}\nResume in Antigravity: ${resumeCommand}\n`;
+}
+
 export function renderStoredJobResult(job, storedJob) {
   const threadId = storedJob?.threadId ?? job.threadId ?? null;
   const resumeCommand = threadId ? `agy --conversation ${threadId}` : null;
-  if (isStructuredReviewStoredResult(storedJob) && storedJob?.rendered) {
-    const output = storedJob.rendered.endsWith("\n") ? storedJob.rendered : `${storedJob.rendered}\n`;
-    if (!threadId) {
-      return output;
-    }
-    return `${output}\nAntigravity conversation ID: ${threadId}\nResume in Antigravity: ${resumeCommand}\n`;
+  const unexpectedChanges = storedJob?.unexpectedChanges ?? job?.unexpectedChanges ?? null;
+  const hasUnexpectedChanges = Array.isArray(unexpectedChanges) && unexpectedChanges.length > 0;
+  const preferRendered =
+    Boolean(storedJob?.rendered) &&
+    (isStructuredReviewStoredResult(storedJob) || hasUnexpectedChanges || job.status === "failed");
+
+  if (preferRendered) {
+    return appendConversationFooter(storedJob.rendered, threadId, resumeCommand);
   }
 
   const rawOutput =
@@ -408,19 +433,12 @@ export function renderStoredJobResult(job, storedJob) {
     (typeof storedJob?.result?.agy?.stdout === "string" && storedJob.result.agy.stdout) ||
     "";
   if (rawOutput) {
-    const output = rawOutput.endsWith("\n") ? rawOutput : `${rawOutput}\n`;
-    if (!threadId) {
-      return output;
-    }
-    return `${output}\nAntigravity conversation ID: ${threadId}\nResume in Antigravity: ${resumeCommand}\n`;
+    const warning = hasUnexpectedChanges ? formatUnexpectedChangesWarning(unexpectedChanges) : "";
+    return appendConversationFooter(`${warning}${rawOutput}`, threadId, resumeCommand);
   }
 
   if (storedJob?.rendered) {
-    const output = storedJob.rendered.endsWith("\n") ? storedJob.rendered : `${storedJob.rendered}\n`;
-    if (!threadId) {
-      return output;
-    }
-    return `${output}\nAntigravity conversation ID: ${threadId}\nResume in Antigravity: ${resumeCommand}\n`;
+    return appendConversationFooter(storedJob.rendered, threadId, resumeCommand);
   }
 
   const lines = [
@@ -472,5 +490,129 @@ export function renderCancelReport(job) {
   }
   lines.push("- Check `/agy:runs` for the updated queue.");
 
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
+export function renderModelsReport(report) {
+  const lines = ["# Antigravity Models", ""];
+  if (report.query) {
+    lines.push(`Filter: \`${report.query}\` (${report.matched} of ${report.total} models)`);
+  } else {
+    lines.push(`Available models: ${report.total}`);
+  }
+  lines.push("");
+
+  if (!report.models || report.models.length === 0) {
+    lines.push("No matching models found.");
+    return `${lines.join("\n").trimEnd()}\n`;
+  }
+
+  lines.push("| Model Slug | Display Name |");
+  lines.push("| --- | --- |");
+  for (const model of report.models) {
+    lines.push(`| \`${escapeMarkdownCell(model.id)}\` | ${escapeMarkdownCell(model.name)} |`);
+  }
+  lines.push("", "Pass `--model <slug>` to `review`, `critique`, `run`, or `import`.");
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
+export function renderConversationsReport(report) {
+  const lines = ["# Antigravity Conversations", ""];
+  const summaryParts = [`Total saved: ${report.total}`];
+  if (report.query) {
+    summaryParts.push(`Query: \`${report.query}\`${report.deep ? " (title + transcript)" : " (title + ID)"}`);
+    summaryParts.push(`Matched: ${report.matched}`);
+  }
+  if (report.status) {
+    summaryParts.push(`Status: ${report.status}`);
+  }
+  if (report.shown < report.matched) {
+    summaryParts.push(`Showing: ${report.shown} (pass \`--all\` or \`--limit 0\` for all)`);
+  }
+  lines.push(summaryParts.join(" | "), "");
+
+  if (!report.conversations || report.conversations.length === 0) {
+    lines.push("No matching local Antigravity conversations found.");
+    if (report.query && !report.deep) {
+      lines.push("", "Tip: retry with `--deep` to also search conversation transcript contents.");
+    }
+    return `${lines.join("\n").trimEnd()}\n`;
+  }
+
+  const hasSnippets = report.conversations.some((item) => item.snippet);
+  if (hasSnippets) {
+    lines.push("| ID | Modified | Status | Size | Title | Match |");
+    lines.push("| --- | --- | --- | --- | --- | --- |");
+    for (const item of report.conversations) {
+      const matchText = item.snippet ? `[${item.matchSource}] ${item.snippet}` : (item.matchSource ?? "");
+      lines.push(
+        `| \`${escapeMarkdownCell(item.id)}\` | ${escapeMarkdownCell(item.modified)} | ${escapeMarkdownCell(item.status)} | ${escapeMarkdownCell(item.size)} | ${escapeMarkdownCell(item.title)} | ${escapeMarkdownCell(matchText)} |`
+      );
+    }
+  } else {
+    lines.push("| ID | Modified | Status | Size | Title |");
+    lines.push("| --- | --- | --- | --- | --- |");
+    for (const item of report.conversations) {
+      lines.push(
+        `| \`${escapeMarkdownCell(item.id)}\` | ${escapeMarkdownCell(item.modified)} | ${escapeMarkdownCell(item.status)} | ${escapeMarkdownCell(item.size)} | ${escapeMarkdownCell(item.title)} |`
+      );
+    }
+  }
+
+  lines.push(
+    "",
+    "Resume via bridge: `node scripts/agy-bridge.mjs run --conversation <id> [--cwd <repo>] [--write] \"<prompt>\"`",
+    "Resume interactively: `agy --conversation <id>`"
+  );
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
+export function renderUsageReport(report) {
+  const lines = ["# Antigravity Quota Usage", ""];
+  if (!report.groups || report.groups.length === 0) {
+    lines.push("No quota usage buckets reported.");
+    return `${lines.join("\n").trimEnd()}\n`;
+  }
+
+  lines.push("| Group | Window | Remaining | Resets At |");
+  lines.push("| --- | --- | --- | --- |");
+  for (const group of report.groups) {
+    for (const bucket of group.buckets ?? []) {
+      const remaining = bucket.remainingPercent == null ? "n/a" : `${bucket.remainingPercent}%`;
+      const reset =
+        bucket.resetTime && !String(bucket.resetTime).startsWith("1970-01-01")
+          ? bucket.resetTime
+          : "—";
+      lines.push(
+        `| ${escapeMarkdownCell(group.name)} | ${escapeMarkdownCell(bucket.name || bucket.window || "")} | ${escapeMarkdownCell(remaining)} | ${escapeMarkdownCell(reset)} |`
+      );
+    }
+  }
+
+  const groupNotes = report.groups.filter((group) => group.description);
+  if (groupNotes.length > 0) {
+    lines.push("");
+    for (const group of groupNotes) {
+      lines.push(`- **${group.name}**: ${group.description}`);
+    }
+  }
+
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
+export function renderAgentsReport(report) {
+  const lines = ["# Antigravity Agents", ""];
+  if (!report.agents || report.agents.length === 0) {
+    lines.push("No custom Antigravity agents are currently defined.");
+    return `${lines.join("\n").trimEnd()}\n`;
+  }
+
+  lines.push(`Available agents: ${report.total}`, "");
+  lines.push("| Agent | Description |");
+  lines.push("| --- | --- |");
+  for (const agent of report.agents) {
+    lines.push(`| \`${escapeMarkdownCell(agent.name)}\` | ${escapeMarkdownCell(agent.description || "")} |`);
+  }
+  lines.push("", "Pass `--agent <name>` to `run`.");
   return `${lines.join("\n").trimEnd()}\n`;
 }

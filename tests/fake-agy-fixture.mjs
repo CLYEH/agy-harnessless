@@ -26,6 +26,60 @@ const FAKE_MODELS = [
   "gpt-oss-120b-medium\tGPT-OSS 120B (Medium)"
 ];
 
+const FAKE_CONVERSATIONS = [
+  "11111111-1111-4111-8111-111111111111  141.8 KB  2026-05-20 12:43  idle    Digitizing Indoor Floor Plans",
+  "22222222-2222-4222-8222-222222222222  2.6 MB    2026-09-03 10:01  idle    (untitled)",
+  "33333333-3333-4333-8333-333333333333  5.8 MB    2026-12-07 11:21  active  Repo Optimization And Codex Plugin"
+];
+
+const FAKE_AGENTS = [
+  "reviewer\tFocused code reviewer",
+  "architect\tSystem design specialist"
+];
+
+const FAKE_USAGE_ENVELOPE = {
+  conversation_id: "",
+  status: "SUCCESS",
+  response: "Gemini Models\tWeekly Limit Remaining\t93%\t2026-12-13T03:18:37Z\n",
+  duration_seconds: 0,
+  num_turns: 0,
+  usage: {
+    input_tokens: 0,
+    output_tokens: 0,
+    thinking_tokens: 0,
+    cache_read_tokens: 0,
+    total_tokens: 0
+  },
+  command: {
+    name: "usage",
+    data: {
+      description: "Quota summary for fake agy.",
+      groups: [
+        {
+          name: "Gemini Models",
+          description: "Gemini 4 Neon, Carbon, Hydrogen",
+          buckets: [
+            {
+              id: "gemini-weekly",
+              name: "Weekly Limit Remaining",
+              window: "weekly",
+              remaining_fraction: 0.93,
+              reset_time: "2026-12-13T03:18:37Z"
+            },
+            {
+              id: "gemini-5h",
+              name: "Five Hour Limit Remaining",
+              window: "5h",
+              remaining_fraction: 0.79,
+              reset_time: "2026-12-07T06:44:30Z"
+            }
+          ]
+        }
+      ]
+    }
+  }
+};
+
 /** The conversation id that the fake treats as "not found" (see "Resume" in the contract). */
 export const MISSING_CONVERSATION_ID = "missing-conversation";
 
@@ -50,6 +104,9 @@ function fakeAgySource(scenario) {
     "const argv = process.argv.slice(2);",
     "",
     `const MODELS = ${JSON.stringify(FAKE_MODELS)};`,
+    `const CONVERSATIONS = ${JSON.stringify(FAKE_CONVERSATIONS)};`,
+    `const AGENTS = ${JSON.stringify(FAKE_AGENTS)};`,
+    `const USAGE_ENVELOPE = ${JSON.stringify(FAKE_USAGE_ENVELOPE)};`,
     "const ZERO_USAGE = {",
     "  input_tokens: 0,",
     "  output_tokens: 0,",
@@ -90,6 +147,37 @@ function fakeAgySource(scenario) {
     "  process.exit(0);",
     "}",
     "",
+    'if (argv[0] === "usage") {',
+    '  if (scenario === "not-logged-in") {',
+    '    process.stderr.write("Not logged in.\\n");',
+    "    process.exit(1);",
+    "  }",
+    '  if (hasFlag("--json") || flagValue("--output-format") === "json") {',
+    '    process.stdout.write(JSON.stringify(USAGE_ENVELOPE) + "\\n");',
+    "  } else {",
+    "    process.stdout.write(USAGE_ENVELOPE.response);",
+    "  }",
+    "  process.exit(0);",
+    "}",
+    "",
+    'if (argv[0] === "agents" || argv[0] === "agent") {',
+    '  process.stdout.write(AGENTS.join("\\n") + "\\n");',
+    "  process.exit(0);",
+    "}",
+    "",
+    'if (argv[0] === "conversations" && argv[1] === "list") {',
+    '  const lines = [',
+    '    "Saved conversations: " + CONVERSATIONS.length + " (total 8.5 MB)",',
+    '    "",',
+    '    "ID                                    SIZE      MODIFIED          STATUS  TITLE",',
+    "    ...CONVERSATIONS,",
+    '    "",',
+    '    "Showing " + CONVERSATIONS.length + " of " + CONVERSATIONS.length + " conversations (use --limit 0 to show all)."',
+    "  ];",
+    '  process.stdout.write(lines.join("\\n") + "\\n");',
+    "  process.exit(0);",
+    "}",
+    "",
     "let promptIndex = -1;",
     'for (const flag of ["-p", "--print", "--prompt"]) {',
     "  const index = argv.indexOf(flag);",
@@ -112,18 +200,28 @@ function fakeAgySource(scenario) {
     "  process.exit(2);",
     "}",
     "",
+    "// Simulate an older agy (< 1.5) that does not support --settings.",
+    'if (scenario === "legacy-no-settings" && hasFlag("--settings")) {',
+    '  process.stderr.write("flag provided but not defined: -settings\\n");',
+    "  process.exit(2);",
+    "}",
+    "",
+    'const outputFormat = flagValue("--output-format") || "json";',
+    'const isStreamJson = outputFormat === "stream-json";',
+    "",
     "// VERIFIED failure shape: ERROR envelope on stdout, empty stderr, exit 1.",
     'if (scenario === "fail-print") {',
+    "  const errorEnvelope = {",
+    '    conversation_id: "",',
+    '    status: "ERROR",',
+    '    response: "",',
+    '    error: "fake agy failed the print run",',
+    "    duration_seconds: 0,",
+    "    num_turns: 0,",
+    "    usage: ZERO_USAGE",
+    "  };",
     "  process.stdout.write(",
-    "    JSON.stringify({",
-    '      conversation_id: "",',
-    '      status: "ERROR",',
-    '      response: "",',
-    '      error: "fake agy failed the print run",',
-    "      duration_seconds: 0,",
-    "      num_turns: 0,",
-    "      usage: ZERO_USAGE",
-    '    }) + "\\n"',
+    '    JSON.stringify(isStreamJson ? { event: "result", result: errorEnvelope } : errorEnvelope) + "\\n"',
     "  );",
     "  process.exit(1);",
     "}",
@@ -193,7 +291,13 @@ function fakeAgySource(scenario) {
     "envelope.usage = ZERO_USAGE;",
     "",
     "function finish() {",
-    '  process.stdout.write(JSON.stringify(envelope) + "\\n");',
+    "  if (isStreamJson) {",
+    '    process.stdout.write(JSON.stringify({ event: "init", conversation_id: conversationId, init: { cwd: process.cwd() } }) + "\\n");',
+    '    process.stdout.write(JSON.stringify({ event: "step_update", step_update: { conversation_id: conversationId, step_index: 1, state: "ACTIVE", step_type: "tool", tool_name: "view_file", tool_info: { name: "view_file", parameters: { Path: "src/app.js" } } } }) + "\\n");',
+    '    process.stdout.write(JSON.stringify({ event: "result", result: envelope }) + "\\n");',
+    "  } else {",
+    '    process.stdout.write(JSON.stringify(envelope) + "\\n");',
+    "  }",
     "  process.exit(0);",
     "}",
     "",

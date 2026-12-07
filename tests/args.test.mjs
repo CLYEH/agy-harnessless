@@ -42,3 +42,11 @@ test("parseArgs can warn on unknown long options without treating them as positi
   assert.deepEqual(result.positionals, ["working-tree", "focus text"]);
   assert.equal(result.options.scope, undefined);
 });
+
+test("parseArgs accumulates repeatable multiValueOptions", () => {
+  const result = parseArgs(["--add-dir", "/repo-a", "--add-dir=/repo-b", "prompt"], {
+    multiValueOptions: ["add-dir"]
+  });
+  assert.deepEqual(result.options["add-dir"], ["/repo-a", "/repo-b"]);
+  assert.deepEqual(result.positionals, ["prompt"]);
+});

@@ -21,8 +21,9 @@ function resolveUserPath(cwd, value) {
   if (value === "~") {
     return os.homedir();
   }
-  if (String(value).startsWith("~/")) {
-    return path.join(os.homedir(), String(value).slice(2));
+  const text = String(value);
+  if (text.startsWith("~/") || text.startsWith("~\\")) {
+    return path.join(os.homedir(), text.slice(2));
   }
   return ensureAbsolutePath(cwd, value);
 }

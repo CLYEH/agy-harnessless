@@ -245,7 +245,7 @@ test("review rejects unsupported --effort values", () => {
   // value up front instead of turning a typo into an unexplained failed run.
   const { repo, binDir, pluginDataDir } = setupReviewableRepo();
 
-  for (const effort of ["extreme", "xhigh", "max"]) {
+  for (const effort of ["extreme", "turbo", "ultra"]) {
     const result = run("node", [SCRIPT, "review", "--effort", effort], {
       cwd: repo,
       env: pluginDataEnv(pluginDataDir, binDir)
@@ -253,6 +253,27 @@ test("review rejects unsupported --effort values", () => {
 
     assert.notEqual(result.status, 0, `expected rejection for --effort ${effort}`);
     assert.match(`${result.stdout}\n${result.stderr}`, /Unsupported reasoning effort/i);
+  }
+});
+
+test("review accepts xhigh and max reasoning efforts and repeatable --add-dir", () => {
+  const { repo, binDir, pluginDataDir, fakeAgyLog } = setupReviewableRepo();
+  const extraDir = makeTempDir();
+
+  for (const effort of ["xhigh", "max"]) {
+    const result = run(
+      "node",
+      [SCRIPT, "review", "--effort", effort, "--add-dir", extraDir],
+      {
+        cwd: repo,
+        env: pluginDataEnv(pluginDataDir, binDir, { FAKE_AGY_LOG: fakeAgyLog })
+      }
+    );
+    assert.equal(result.status, 0, result.stderr);
+    const argv = lastFakeAgyArgv(fakeAgyLog);
+    assert.equal(argv[argv.indexOf("--effort") + 1], effort);
+    const addDirs = argv.filter((_, index) => index > 0 && argv[index - 1] === "--add-dir");
+    assert.equal(addDirs.length, 2, `expected primary + extra --add-dir: ${JSON.stringify(addDirs)}`);
   }
 });
 
@@ -1149,4 +1170,323 @@ test("run-resume-candidate reports unavailable when the only run has no conversa
   });
   assert.equal(candidate.status, 0, candidate.stderr);
   assert.equal(JSON.parse(candidate.stdout).available, false);
+});
+
+test("bridge CLI supports --help, -h, subcommand --help, and --version without invoking agy", () => {
+  const topHelp = run("node", [SCRIPT, "-h"], { cwd: ROOT });
+  assert.equal(topHelp.status, 0, topHelp.stderr);
+  assert.match(topHelp.stdout, /Usage:/);
+  assert.match(topHelp.stdout, /--prompt-file/);
+  assert.match(topHelp.stdout, /--timeout-ms/);
+
+  const reviewHelp = run("node", [SCRIPT, "review", "--help"], { cwd: ROOT });
+  assert.equal(reviewHelp.status, 0, reviewHelp.stderr);
+  assert.match(reviewHelp.stdout, /agy-bridge\.mjs review/);
+
+  const runHelp = run("node", [SCRIPT, "run", "-h"], { cwd: ROOT });
+  assert.equal(runHelp.status, 0, runHelp.stderr);
+  assert.match(runHelp.stdout, /agy-bridge\.mjs run/);
+
+  const version = run("node", [SCRIPT, "--version"], { cwd: ROOT });
+  assert.equal(version.status, 0, version.stderr);
+  assert.match(version.stdout.trim(), /^\d+\.\d+\.\d+/);
+
+  const unknown = run("node", [SCRIPT, "no-such-cmd"], { cwd: ROOT });
+  assert.notEqual(unknown.status, 0);
+  assert.match(unknown.stderr, /--help/);
+});
+
+test("run accepts --wait without warning and does not mistake --help inside a prompt for CLI help", () => {
+  const { repo, binDir, pluginDataDir, fakeAgyLog } = setupReviewableRepo();
+
+  const result = run("node", [SCRIPT, "run", "--wait", "explain the --help flag"], {
+    cwd: repo,
+    env: pluginDataEnv(pluginDataDir, binDir, { FAKE_AGY_LOG: fakeAgyLog })
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.stderr, /ignoring unknown option --wait/);
+  assert.match(result.stdout, /Handled the requested task/);
+});
+
+test("run --background --resume-last fails fast when no prior delegate session exists", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  installFakeAgy(binDir);
+  initGitRepo(repo);
+
+  const result = run("node", [SCRIPT, "run", "--background", "--resume-last", "keep going"], {
+    cwd: repo,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /No previous Antigravity delegate session was found/);
+  withPluginData(pluginDataDir, () => {
+    assert.deepEqual(listJobs(repo), []);
+  });
+});
+
+test("check provides actionable nextSteps when node is missing from PATH", () => {
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  const { scriptPath } = installFakeAgy(binDir);
+
+  const result = run(process.execPath, [SCRIPT, "check", "--json"], {
+    cwd: ROOT,
+    env: envWithPathOnly(pluginDataEnv(pluginDataDir, binDir, { AGY_BINARY: scriptPath }), binDir)
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.ready, false);
+  assert.ok(payload.nextSteps.some((step) => /Node\.js/i.test(step) && /PATH/.test(step)));
+});
+
+test("show preserves unexpectedChanges warning for a read-only run that modified files", () => {
+  const { repo, binDir, pluginDataDir } = setupRogueRepo();
+
+  const runResult = run("node", [SCRIPT, "run", "audit the auth boundary"], {
+    cwd: repo,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+  assert.equal(runResult.status, 0, runResult.stderr);
+
+  const shown = run("node", [SCRIPT, "show"], {
+    cwd: repo,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+  assert.equal(shown.status, 0, shown.stderr);
+  assert.match(shown.stdout, CHANGE_WARNING);
+  assert.match(shown.stdout, new RegExp(ROGUE_WRITE_FILE.replace(".", "\\.")));
+});
+
+test("import forwards optional --model and --effort to agy", () => {
+  const { repo, binDir, pluginDataDir, fakeAgyLog } = setupReviewableRepo();
+  const configDir = makeTempDir();
+  const projects = path.join(configDir, "projects", "demo");
+  fs.mkdirSync(projects, { recursive: true });
+  const sessionPath = path.join(projects, "sess.jsonl");
+  fs.writeFileSync(
+    sessionPath,
+    JSON.stringify({ type: "user", message: { role: "user", content: "hi" } }) + "\n",
+    "utf8"
+  );
+
+  const result = run(
+    "node",
+    [SCRIPT, "import", "--source", sessionPath, "--model", "gemini-3.6-flash-high", "--effort", "high", "--json"],
+    {
+      cwd: repo,
+      env: pluginDataEnv(pluginDataDir, binDir, {
+        CLAUDE_CONFIG_DIR: configDir,
+        FAKE_AGY_LOG: fakeAgyLog
+      })
+    }
+  );
+
+  assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`);
+  const argv = lastFakeAgyArgv(fakeAgyLog);
+  assert.equal(argv[argv.indexOf("--model") + 1], "gemini-3.6-flash-high");
+  assert.equal(argv[argv.indexOf("--effort") + 1], "high");
+});
+
+test("models lists and filters available model slugs", () => {
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  installFakeAgy(binDir);
+
+  const jsonResult = run("node", [SCRIPT, "models", "--query", "gemini 3.8", "--json"], {
+    cwd: ROOT,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+  assert.equal(jsonResult.status, 0, jsonResult.stderr);
+  const payload = JSON.parse(jsonResult.stdout);
+  assert.equal(payload.total, 8);
+  assert.equal(payload.matched, 2);
+  assert.ok(payload.models.every((model) => model.id.includes("3.8")));
+
+  const rendered = run("node", [SCRIPT, "models"], {
+    cwd: ROOT,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+  assert.equal(rendered.status, 0, rendered.stderr);
+  assert.match(rendered.stdout, /# Antigravity Models/);
+  assert.match(rendered.stdout, /gemini-3\.8-flash-high/);
+});
+
+test("conversations searches saved sessions across workspaces with optional --deep", () => {
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  const agyHome = makeTempDir();
+  installFakeAgy(binDir);
+
+  const transcriptDir = path.join(
+    agyHome,
+    "brain",
+    "22222222-2222-4222-8222-222222222222",
+    ".system_generated",
+    "logs"
+  );
+  fs.mkdirSync(transcriptDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(transcriptDir, "transcript.jsonl"),
+    JSON.stringify({ role: "assistant", text: "found cross-repo-needle-99" }) + "\n",
+    "utf8"
+  );
+
+  const byTitle = run("node", [SCRIPT, "conversations", "--query", "floor plans", "--json"], {
+    cwd: ROOT,
+    env: pluginDataEnv(pluginDataDir, binDir, { AGY_HOME: agyHome })
+  });
+  assert.equal(byTitle.status, 0, byTitle.stderr);
+  const titlePayload = JSON.parse(byTitle.stdout);
+  assert.equal(titlePayload.matched, 1);
+  assert.equal(titlePayload.conversations[0].id, "11111111-1111-4111-8111-111111111111");
+
+  const deepRendered = run("node", [SCRIPT, "conversations", "--query", "cross-repo-needle-99", "--deep"], {
+    cwd: ROOT,
+    env: pluginDataEnv(pluginDataDir, binDir, { AGY_HOME: agyHome })
+  });
+  assert.equal(deepRendered.status, 0, deepRendered.stderr);
+  assert.match(deepRendered.stdout, /# Antigravity Conversations/);
+  assert.match(deepRendered.stdout, /22222222-2222-4222-8222-222222222222/);
+  assert.match(deepRendered.stdout, /cross-repo-needle-99/);
+});
+
+test("run --conversation resumes an explicit conversation ID and supports cross-workspace --cwd", () => {
+  const { repo, binDir, pluginDataDir, fakeAgyLog } = setupReviewableRepo();
+  const otherRepo = makeTempDir();
+  initGitRepo(otherRepo);
+  const explicitId = "11111111-1111-4111-8111-111111111111";
+
+  const result = run(
+    "node",
+    [SCRIPT, "run", "--conversation", explicitId, "--cwd", otherRepo, "continue the work"],
+    {
+      cwd: repo,
+      env: pluginDataEnv(pluginDataDir, binDir, { FAKE_AGY_LOG: fakeAgyLog })
+    }
+  );
+  assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`);
+  const argv = lastFakeAgyArgv(fakeAgyLog);
+  assert.equal(argv[argv.indexOf("--conversation") + 1], explicitId);
+  assert.equal(
+    fs.realpathSync.native(argv[argv.indexOf("--add-dir") + 1]),
+    fs.realpathSync.native(otherRepo)
+  );
+
+  // Explicit --conversation cannot be combined with --resume-last or --fresh.
+  const conflict = run(
+    "node",
+    [SCRIPT, "run", "--conversation", explicitId, "--fresh", "hi"],
+    {
+      cwd: repo,
+      env: pluginDataEnv(pluginDataDir, binDir)
+    }
+  );
+  assert.notEqual(conflict.status, 0);
+  assert.match(conflict.stderr, /Choose only one of --conversation/);
+
+  // Explicit --conversation with an unknown ID still fails instead of adopting a fresh thread.
+  const missing = run(
+    "node",
+    [SCRIPT, "run", "--conversation", MISSING_CONVERSATION_ID, "continue"],
+    {
+      cwd: repo,
+      env: pluginDataEnv(pluginDataDir, binDir)
+    }
+  );
+  assert.notEqual(missing.status, 0);
+  assert.match(`${missing.stdout}\n${missing.stderr}`, /was not found/i);
+});
+
+test("usage and agents subcommands render Markdown and structured JSON", () => {
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  installFakeAgy(binDir);
+
+  const usageJson = run("node", [SCRIPT, "usage", "--json"], {
+    cwd: ROOT,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+  assert.equal(usageJson.status, 0, usageJson.stderr);
+  const usagePayload = JSON.parse(usageJson.stdout);
+  assert.equal(usagePayload.groups[0].buckets[0].remainingPercent, 93);
+
+  const usageRendered = run("node", [SCRIPT, "usage"], {
+    cwd: ROOT,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+  assert.equal(usageRendered.status, 0, usageRendered.stderr);
+  assert.match(usageRendered.stdout, /# Antigravity Quota Usage/);
+  assert.match(usageRendered.stdout, /93%/);
+
+  const agentsJson = run("node", [SCRIPT, "agents", "--json"], {
+    cwd: ROOT,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+  assert.equal(agentsJson.status, 0, agentsJson.stderr);
+  assert.equal(JSON.parse(agentsJson.stdout).total, 2);
+
+  const agentsRendered = run("node", [SCRIPT, "agents"], {
+    cwd: ROOT,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+  assert.equal(agentsRendered.status, 0, agentsRendered.stderr);
+  assert.match(agentsRendered.stdout, /# Antigravity Agents/);
+  assert.match(agentsRendered.stdout, /`reviewer`/);
+});
+
+test("run supports --json-schema, repeatable --add-dir, --agent, --remote-agent, and --project", () => {
+  const { repo, binDir, pluginDataDir, fakeAgyLog } = setupReviewableRepo();
+  const extraDir = makeTempDir();
+  const schemaFile = path.join(makeTempDir(), "custom-schema.json");
+  fs.writeFileSync(
+    schemaFile,
+    JSON.stringify({ type: "object", properties: { summary: { type: "string" } } }),
+    "utf8"
+  );
+
+  const result = run(
+    "node",
+    [
+      SCRIPT,
+      "run",
+      "--json",
+      "--json-schema",
+      schemaFile,
+      "--add-dir",
+      extraDir,
+      "--agent",
+      "architect",
+      "--project",
+      "proj-9",
+      "--remote-agent",
+      "extract summary"
+    ],
+    {
+      cwd: repo,
+      env: pluginDataEnv(pluginDataDir, binDir, { FAKE_AGY_LOG: fakeAgyLog })
+    }
+  );
+  assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`);
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.structuredOutput?.summary, FAKE_REVIEW_SUMMARY);
+
+  const argv = lastFakeAgyArgv(fakeAgyLog);
+  assert.ok(argv.includes("--json-schema"));
+  assert.equal(argv[argv.indexOf("--agent") + 1], "architect");
+  assert.equal(argv[argv.indexOf("--project") + 1], "proj-9");
+  assert.ok(argv.includes("--remote-agent"));
+  const addDirs = argv.filter((_, index) => index > 0 && argv[index - 1] === "--add-dir");
+  assert.equal(addDirs.length, 2);
+
+  const badSchema = run("node", [SCRIPT, "run", "--json-schema", "{not-json", "hi"], {
+    cwd: repo,
+    env: pluginDataEnv(pluginDataDir, binDir)
+  });
+  assert.notEqual(badSchema.status, 0);
+  assert.match(badSchema.stderr, /Invalid inline --json-schema/);
 });

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import process from "node:process";
@@ -12,7 +13,9 @@ export const DEFAULT_CONTINUE_PROMPT =
 
 const DEFAULT_BINARY = "agy";
 const BINARY_ENV = "AGY_BINARY";
+const AGY_HOME_ENV = "AGY_HOME";
 const PRINT_TIMEOUT_ENV = "AGY_PRINT_TIMEOUT";
+const MAX_DEEP_TRANSCRIPT_BYTES = 8 * 1024 * 1024;
 // agy's own default is 5m, which is far too short for a review of a large diff.
 const DEFAULT_PRINT_TIMEOUT = "30m";
 // Windows PATHEXT default, used when the environment does not set one.
@@ -21,11 +24,18 @@ const DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD";
 // script shims that only a shell can start.
 const DIRECT_SPAWN_EXTENSIONS = new Set([".exe", ".com"]);
 const SHELL_SPAWN_EXTENSIONS = new Set([".cmd", ".bat"]);
-// agy does not enforce read-only: `--mode plan` only prepends a model-level
-// instruction, and workspace files stay writable (VERIFIED — a plan-mode run
-// called write_to_file and created the file). This preamble is the mitigation
-// that held in every probe, together with the bridge's post-run change
-// detection. It is best-effort, not a boundary.
+// On agy 1.5+, `--settings` enforces per-invocation permission deny rules in-memory
+// (never persisted to the user's global settings.json). Denying `write_file(*)` and
+// `edit_file(*)` hard-blocks file edits at the harness layer even when global settings
+// have `toolPermission: "always-proceed"`, while still allowing read-only inspection
+// and `git diff` commands needed by large reviews/critiques.
+export const READ_ONLY_SETTINGS = Object.freeze({
+  permissions: {
+    deny: ["write_file(*)", "edit_file(*)"]
+  }
+});
+// In addition to `--settings` (agy 1.5+), keep the READ-ONLY preamble and post-run
+// change detection so older agy builds and shell commands are still mitigated and audited.
 export const READ_ONLY_PREAMBLE =
   "READ-ONLY RUN. You must not create, modify, or delete any file, and must not run commands that change repository state. If the task requires a change, describe the change instead of making it.";
 // In `--mode plan` agy answers almost any prompt with "I created an
@@ -235,11 +245,14 @@ export function runModelsProbe(cwd, options = {}) {
     });
   }
 
-  // `agy models` prints one model slug per line. Exit 0 plus at least one
+  // `agy models` prints one model entry per line. Exit 0 plus at least one
   // non-empty line is the only available signal: the logged-out output could
   // not be observed without discarding the user's credentials.
-  const stdout = (result.stdout || "").trim();
-  const firstModel = firstLine(stdout);
+  const modelLines = (result.stdout || "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const firstModel = modelLines[0];
   if (!firstModel) {
     return buildAuthStatus({
       available: true,
@@ -249,10 +262,12 @@ export function runModelsProbe(cwd, options = {}) {
     });
   }
 
+  const displayFirstModel = firstModel.replace(/\s+/g, " ");
   return buildAuthStatus({
     available: true,
     loggedIn: true,
-    detail: `agy models succeeded (${firstModel})`,
+    detail: `agy models succeeded (${displayFirstModel})`,
+    modelCount: modelLines.length,
     source: "models-probe",
     authMethod: "agy-cli",
     verified: true
@@ -274,11 +289,371 @@ export function getAgyAuthStatus(cwd, options = {}) {
   return runModelsProbe(cwd, { ...options, binary: availability.binary });
 }
 
-function firstLine(text) {
-  return String(text ?? "")
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find(Boolean);
+export function resolveAgyHome(env = process.env) {
+  const override = env?.[AGY_HOME_ENV];
+  if (override && String(override).trim()) {
+    return path.resolve(String(override).trim());
+  }
+  return path.join(os.homedir(), ".gemini", "antigravity-cli");
+}
+
+function splitQueryTerms(query) {
+  return String(query ?? "")
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+export function parseModelsOutput(stdout) {
+  const models = [];
+  for (const rawLine of String(stdout ?? "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      continue;
+    }
+    const tabIndex = line.indexOf("\t");
+    if (tabIndex !== -1) {
+      const id = line.slice(0, tabIndex).trim();
+      const name = line.slice(tabIndex + 1).trim() || id;
+      if (id) {
+        models.push({ id, name });
+      }
+      continue;
+    }
+    models.push({ id: line, name: line });
+  }
+  return models;
+}
+
+export function listAgyModels(cwd, options = {}) {
+  const env = options.env ?? process.env;
+  const binary = options.binary ?? resolveAgyBinary(env);
+  const result = runAgy(["models"], { cwd, env, binary });
+
+  if (result.error && /** @type {NodeJS.ErrnoException} */ (result.error).code === "ENOENT") {
+    throw new Error("Antigravity CLI is not installed or not on PATH. Run `/agy:check` for setup instructions.");
+  }
+  if (result.error) {
+    throw result.error;
+  }
+  if (result.status !== 0) {
+    const detail = (result.stderr || result.stdout || `exit ${result.status}`).trim();
+    throw new Error(detail || "agy models failed; verify authentication with `agy models`.");
+  }
+
+  const allModels = parseModelsOutput(result.stdout);
+  const query = String(options.query ?? "").trim();
+  const terms = splitQueryTerms(query);
+  const models =
+    terms.length === 0
+      ? allModels
+      : allModels.filter((model) => {
+          const haystack = `${model.id} ${model.name}`.toLowerCase();
+          return terms.every((term) => haystack.includes(term));
+        });
+
+  return {
+    total: allModels.length,
+    matched: models.length,
+    query: query || null,
+    models
+  };
+}
+
+const CONVERSATION_ROW_PATTERN =
+  /^([^\s]+)\s+([\d.]+\s*(?:[KMGT]?B))\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\s+(\S+)\s*(.*)$/;
+
+export function parseConversationsOutput(stdout) {
+  const conversations = [];
+  for (const rawLine of String(stdout ?? "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      continue;
+    }
+    const match = line.match(CONVERSATION_ROW_PATTERN);
+    if (!match) {
+      continue;
+    }
+    const [, id, size, modified, status, rawTitle] = match;
+    if (id.toUpperCase() === "ID") {
+      continue;
+    }
+    conversations.push({
+      id,
+      size: size.replace(/\s+/g, " ").trim(),
+      modified: modified.replace(/\s+/g, " ").trim(),
+      status: status.trim(),
+      title: rawTitle.trim() || "(untitled)"
+    });
+  }
+  // Sort newest-first so callers always see the most recent matching sessions at the top.
+  conversations.sort((left, right) => right.modified.localeCompare(left.modified));
+  return conversations;
+}
+
+function readBoundedTailUtf8(filePath, maxBytes) {
+  const stat = fs.statSync(filePath);
+  if (!stat.isFile() || stat.size === 0) {
+    return "";
+  }
+  if (stat.size <= maxBytes) {
+    return fs.readFileSync(filePath, "utf8");
+  }
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const buffer = Buffer.alloc(maxBytes);
+    fs.readSync(fd, buffer, 0, maxBytes, stat.size - maxBytes);
+    return buffer.toString("utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function searchConversationTranscript(agyHome, conversationId, terms) {
+  if (!terms.length) {
+    return null;
+  }
+  const transcriptPath = path.join(
+    agyHome,
+    "brain",
+    conversationId,
+    ".system_generated",
+    "logs",
+    "transcript.jsonl"
+  );
+  if (!fs.existsSync(transcriptPath)) {
+    return null;
+  }
+
+  let content;
+  try {
+    content = readBoundedTailUtf8(transcriptPath, MAX_DEEP_TRANSCRIPT_BYTES);
+  } catch {
+    return null;
+  }
+
+  const lower = content.toLowerCase();
+  if (!terms.every((term) => lower.includes(term))) {
+    return null;
+  }
+
+  const firstIndex = lower.indexOf(terms[0]);
+  const start = Math.max(0, firstIndex - 40);
+  const end = Math.min(content.length, firstIndex + 100);
+  const snippet = content
+    .slice(start, end)
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return `${start > 0 ? "..." : ""}${snippet}${end < content.length ? "..." : ""}`;
+}
+
+export function listAgyConversations(cwd, options = {}) {
+  const env = options.env ?? process.env;
+  const binary = options.binary ?? resolveAgyBinary(env);
+  const result = runAgy(["conversations", "list", "--sort", "age", "--limit", "0"], {
+    cwd,
+    env,
+    binary,
+    maxBuffer: 16 * 1024 * 1024
+  });
+
+  if (result.error && /** @type {NodeJS.ErrnoException} */ (result.error).code === "ENOENT") {
+    throw new Error("Antigravity CLI is not installed or not on PATH. Run `/agy:check` for setup instructions.");
+  }
+  if (result.error) {
+    throw result.error;
+  }
+  if (result.status !== 0) {
+    const detail = (result.stderr || result.stdout || `exit ${result.status}`).trim();
+    throw new Error(detail || "agy conversations list failed.");
+  }
+
+  const all = parseConversationsOutput(result.stdout);
+  const statusFilter = options.status ? String(options.status).trim().toLowerCase() : null;
+  const query = String(options.query ?? "").trim();
+  const terms = splitQueryTerms(query);
+  const deep = Boolean(options.deep);
+  const agyHome = deep ? resolveAgyHome(env) : null;
+
+  let filtered = statusFilter
+    ? all.filter((item) => item.status.toLowerCase() === statusFilter)
+    : all;
+
+  if (terms.length > 0) {
+    const matched = [];
+    for (const item of filtered) {
+      const idLower = item.id.toLowerCase();
+      const titleLower = item.title.toLowerCase();
+      const combined = `${idLower} ${titleLower}`;
+      if (terms.every((term) => combined.includes(term))) {
+        const matchSource = terms.every((term) => idLower.includes(term)) ? "id" : "title";
+        matched.push({ ...item, matchSource });
+        continue;
+      }
+      if (deep && agyHome) {
+        const snippet = searchConversationTranscript(agyHome, item.id, terms);
+        if (snippet != null) {
+          matched.push({ ...item, matchSource: "transcript", snippet });
+        }
+      }
+    }
+    filtered = matched;
+  }
+
+  const parsedLimit = options.limit == null ? 20 : Number(options.limit);
+  const limit = Number.isFinite(parsedLimit) && parsedLimit >= 0 ? Math.floor(parsedLimit) : 20;
+  const conversations = limit === 0 ? filtered : filtered.slice(0, limit);
+
+  return {
+    total: all.length,
+    matched: filtered.length,
+    shown: conversations.length,
+    limit,
+    query: query || null,
+    deep,
+    status: statusFilter,
+    conversations
+  };
+}
+
+export function parseUsageOutput(stdout) {
+  const raw = String(stdout ?? "").trim();
+  if (!raw) {
+    return { description: null, groups: [] };
+  }
+
+  try {
+    const parsed = JSON.parse(raw);
+    const data = parsed?.command?.data ?? parsed?.data ?? parsed;
+    if (Array.isArray(data?.groups)) {
+      return {
+        description: typeof data.description === "string" ? data.description : null,
+        groups: data.groups.map((group) => ({
+          name: String(group.name ?? "Unknown"),
+          description: typeof group.description === "string" ? group.description : null,
+          buckets: Array.isArray(group.buckets)
+            ? group.buckets.map((bucket) => {
+                const fraction = Number(bucket.remaining_fraction);
+                const remainingFraction = Number.isFinite(fraction) ? fraction : null;
+                return {
+                  id: bucket.id ?? null,
+                  name: String(bucket.name ?? ""),
+                  window: bucket.window ?? null,
+                  remainingFraction,
+                  remainingPercent:
+                    remainingFraction == null ? null : Math.round(remainingFraction * 100),
+                  resetTime: bucket.reset_time ?? null,
+                  description: typeof bucket.description === "string" ? bucket.description : null
+                };
+              })
+            : []
+        }))
+      };
+    }
+  } catch {
+  }
+
+  // Fallback for plain tab-separated `agy usage` text output.
+  const groupMap = new Map();
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      continue;
+    }
+    const [groupName, bucketName, percentText, resetTime] = line.split("\t").map((s) => s.trim());
+    if (!groupName || !bucketName) {
+      continue;
+    }
+    const pctMatch = String(percentText ?? "").match(/(\d+(?:\.\d+)?)%/);
+    const remainingPercent = pctMatch ? Math.round(Number(pctMatch[1])) : null;
+    if (!groupMap.has(groupName)) {
+      groupMap.set(groupName, { name: groupName, description: null, buckets: [] });
+    }
+    groupMap.get(groupName).buckets.push({
+      id: null,
+      name: bucketName,
+      window: null,
+      remainingFraction: remainingPercent == null ? null : remainingPercent / 100,
+      remainingPercent,
+      resetTime: resetTime || null,
+      description: null
+    });
+  }
+
+  return {
+    description: null,
+    groups: [...groupMap.values()]
+  };
+}
+
+export function getAgyUsage(cwd, options = {}) {
+  const env = options.env ?? process.env;
+  const binary = options.binary ?? resolveAgyBinary(env);
+  const result = runAgy(["usage", "--json"], { cwd, env, binary });
+
+  if (result.error && /** @type {NodeJS.ErrnoException} */ (result.error).code === "ENOENT") {
+    throw new Error("Antigravity CLI is not installed or not on PATH. Run `/agy:check` for setup instructions.");
+  }
+  if (result.error) {
+    throw result.error;
+  }
+  if (result.status !== 0) {
+    const detail = (result.stderr || result.stdout || `exit ${result.status}`).trim();
+    throw new Error(detail || "agy usage failed; verify authentication with `agy models`.");
+  }
+
+  return parseUsageOutput(result.stdout);
+}
+
+export function parseAgentsOutput(stdout) {
+  const agents = [];
+  for (const rawLine of String(stdout ?? "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /^no agents/i.test(line)) {
+      continue;
+    }
+    const tabIndex = line.indexOf("\t");
+    if (tabIndex !== -1) {
+      const name = line.slice(0, tabIndex).trim();
+      const description = line.slice(tabIndex + 1).trim();
+      if (name) {
+        agents.push({ name, description });
+      }
+      continue;
+    }
+    const parts = line.split(/\s{2,}/);
+    const name = parts[0]?.replace(/^[-*]\s*/, "").trim();
+    const description = parts.slice(1).join(" ").trim();
+    if (name) {
+      agents.push({ name, description });
+    }
+  }
+  return agents;
+}
+
+export function listAgyAgents(cwd, options = {}) {
+  const env = options.env ?? process.env;
+  const binary = options.binary ?? resolveAgyBinary(env);
+  const result = runAgy(["agents"], { cwd, env, binary });
+
+  if (result.error && /** @type {NodeJS.ErrnoException} */ (result.error).code === "ENOENT") {
+    throw new Error("Antigravity CLI is not installed or not on PATH. Run `/agy:check` for setup instructions.");
+  }
+  if (result.error) {
+    throw result.error;
+  }
+  if (result.status !== 0) {
+    const detail = (result.stderr || result.stdout || `exit ${result.status}`).trim();
+    throw new Error(detail || "agy agents failed.");
+  }
+
+  const agents = parseAgentsOutput(result.stdout);
+  return {
+    total: agents.length,
+    agents
+  };
 }
 
 function emitProgress(onProgress, message, phase = null, extra = {}) {
@@ -303,6 +678,24 @@ function resolvePrintTimeout(options = {}) {
   return DEFAULT_PRINT_TIMEOUT;
 }
 
+function normalizeAddDirs(primaryCwd, extraAddDirs = []) {
+  const dirs = [];
+  const seen = new Set();
+  for (const candidate of [primaryCwd, ...(Array.isArray(extraAddDirs) ? extraAddDirs : [])]) {
+    if (!candidate || !String(candidate).trim()) {
+      continue;
+    }
+    const resolved = path.resolve(primaryCwd || process.cwd(), String(candidate).trim());
+    const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    dirs.push(resolved);
+  }
+  return dirs;
+}
+
 function buildHeadlessArgs(prompt, options = {}) {
   const args = [];
 
@@ -316,13 +709,16 @@ function buildHeadlessArgs(prompt, options = {}) {
 
   // Spawning with `cwd` is not enough: headless agy then has no active
   // workspace and its file tools fall back to ~/.gemini/antigravity-cli.
-  // Every run must also name the directory with --add-dir.
-  if (options.cwd) {
-    args.push("--add-dir", options.cwd);
+  // Every run must name the primary directory plus any caller-supplied extra
+  // directories with repeatable `--add-dir`.
+  for (const dir of normalizeAddDirs(options.cwd, options.addDirs)) {
+    args.push("--add-dir", dir);
   }
 
-  // Always json: it is the only output format that carries conversation_id.
-  args.push("--output-format", "json");
+  // Default to stream-json so conversation_id is captured immediately from the
+  // `init` event and live tool/step progress streams into job logs while still
+  // delivering the full final envelope in the `result` event.
+  args.push("--output-format", options.outputFormat === "json" ? "json" : "stream-json");
 
   if (options.jsonSchema) {
     const schemaText =
@@ -335,14 +731,22 @@ function buildHeadlessArgs(prompt, options = {}) {
   if (options.effort) {
     args.push("--effort", options.effort);
   }
+  if (options.agent) {
+    args.push("--agent", options.agent);
+  }
+  if (options.project) {
+    args.push("--project", options.project);
+  }
+  if (options.remoteAgent) {
+    args.push("--remote-agent");
+  }
   if (options.readOnly) {
-    // Plan mode is a model-level instruction, not a boundary: agy prepends the
-    // /plan prefix but workspace files stay writable, so a plan-mode run can
-    // still call write_to_file (VERIFIED). The READ_ONLY_PREAMBLE and the
-    // bridge's post-run change detection are the mitigation; these flags only
-    // bias the model. --sandbox restricts the terminal on POSIX and is a no-op
-    // on Windows.
     args.push("--mode", "plan", "--sandbox");
+    if (options.hardReadOnly !== false) {
+      // Ephemeral per-session deny rules (never written to disk; verified on agy 1.5+).
+      // Hard-blocks file writes even when global settings specify toolPermission=always-proceed.
+      args.push("--settings", JSON.stringify(READ_ONLY_SETTINGS));
+    }
   }
   if (options.write) {
     // Headless runs have no user to click Approve, so a write run must
@@ -356,9 +760,56 @@ function buildHeadlessArgs(prompt, options = {}) {
   return args;
 }
 
+const EDIT_TOOLS = new Set([
+  "write_file",
+  "write_to_file",
+  "edit_file",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "sed_file",
+  "notebook_edit",
+  "generate_image"
+]);
+
+const VERIFY_COMMAND_PATTERN =
+  /\b(test|tests|lint|build|typecheck|type-check|check|verify|validate|pytest|jest|vitest|cargo test|npm test|pnpm test|yarn test|go test|tsc|eslint|ruff)\b/i;
+
+function summarizeToolStep(stepUpdate, isReview) {
+  const toolName = String(stepUpdate?.tool_name ?? stepUpdate?.tool_info?.name ?? "").trim();
+  if (!toolName) {
+    return null;
+  }
+  const params = stepUpdate?.tool_info?.parameters ?? {};
+  const rawTarget =
+    params.CommandLine ??
+    params.command ??
+    params.Path ??
+    params.TargetFile ??
+    params.SearchPath ??
+    params.DirectoryPath ??
+    params.Query ??
+    params.query ??
+    params.Url ??
+    "";
+  const target = String(rawTarget).replace(/\s+/g, " ").trim();
+  const clipped = target.length > 80 ? `${target.slice(0, 77)}...` : target;
+
+  let phase = isReview ? "reviewing" : "investigating";
+  let message = clipped ? `Running tool: ${toolName} (${clipped})` : `Running tool: ${toolName}`;
+
+  if (toolName === "run_command") {
+    phase = VERIFY_COMMAND_PATTERN.test(target) ? "verifying" : isReview ? "reviewing" : "investigating";
+    message = clipped ? `Running command: ${clipped}` : "Running command.";
+  } else if (EDIT_TOOLS.has(toolName)) {
+    phase = "editing";
+  }
+
+  return { message, phase };
+}
+
 function parseEnvelope(stdout) {
-  // In json mode agy prints exactly one JSON line on stdout, but scan the
-  // lines from the end so a stray warning cannot break parsing.
+  // Scan NDJSON / JSON lines from the end so both `--output-format stream-json`
+  // (`{"event":"result","result":{...}}`) and plain `--output-format json` work.
   const lines = String(stdout ?? "").split(/\r?\n/);
   for (let index = lines.length - 1; index >= 0; index -= 1) {
     const line = lines[index].trim();
@@ -367,13 +818,27 @@ function parseEnvelope(stdout) {
     }
     try {
       const parsed = JSON.parse(line);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        continue;
+      }
+      if (parsed.event === "result" && parsed.result && typeof parsed.result === "object") {
+        return parsed.result;
+      }
+      if (
+        Object.prototype.hasOwnProperty.call(parsed, "status") &&
+        (Object.prototype.hasOwnProperty.call(parsed, "response") ||
+          Object.prototype.hasOwnProperty.call(parsed, "conversation_id"))
+      ) {
         return parsed;
       }
     } catch {
     }
   }
   return null;
+}
+
+function isUnsupportedSettingsFlagError(status, stderr) {
+  return status === 2 && /flag.*not defined.*settings|unknown flag.*settings/i.test(String(stderr ?? ""));
 }
 
 export function runHeadlessAgent(cwd, options = {}) {
@@ -429,8 +894,8 @@ export function runHeadlessAgent(cwd, options = {}) {
     });
 
     const agentPid = child.pid ?? null;
-    // No thread id yet: agy assigns the conversation id during the run and
-    // only reports it in the final envelope.
+    // Initial spawn event has no threadId yet; in stream-json mode the `init`
+    // event reports conversation_id shortly after launch.
     emitProgress(options.onProgress, `Running agy (${binary}).`, "starting", {
       agentPid,
       pid: agentPid
@@ -438,11 +903,101 @@ export function runHeadlessAgent(cwd, options = {}) {
 
     let stdout = "";
     let stderr = "";
+    let lineBuffer = "";
+    let streamedEnvelope = null;
+    let streamedThreadId = null;
+    const seenToolSteps = new Set();
+    const isReview = Boolean(options.reviewMode);
+
+    function handleStreamLine(rawLine) {
+      const line = rawLine.trim();
+      if (!line.startsWith("{")) {
+        return;
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        return;
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return;
+      }
+
+      if (parsed.event === "init") {
+        const initId =
+          typeof parsed.conversation_id === "string" && parsed.conversation_id.trim()
+            ? parsed.conversation_id.trim()
+            : null;
+        if (initId && initId !== streamedThreadId) {
+          streamedThreadId = initId;
+          // Never adopt a mismatched conversation_id during resume; close() will fail the run.
+          const safeThreadId = requestedSessionId && initId !== requestedSessionId ? null : initId;
+          if (safeThreadId) {
+            emitProgress(
+              options.onProgress,
+              `Session ready (${safeThreadId}).`,
+              isReview ? "reviewing" : "running",
+              { threadId: safeThreadId, agentPid }
+            );
+          }
+        }
+        return;
+      }
+
+      if (parsed.event === "step_update" && parsed.step_update) {
+        const update = parsed.step_update;
+        const stepId =
+          typeof update.conversation_id === "string" && update.conversation_id.trim()
+            ? update.conversation_id.trim()
+            : null;
+        if (stepId && !streamedThreadId) {
+          streamedThreadId = stepId;
+          const safeThreadId = requestedSessionId && stepId !== requestedSessionId ? null : stepId;
+          if (safeThreadId) {
+            emitProgress(
+              options.onProgress,
+              `Session ready (${safeThreadId}).`,
+              isReview ? "reviewing" : "running",
+              { threadId: safeThreadId, agentPid }
+            );
+          }
+        }
+        if (update.step_type === "tool" && update.state === "ACTIVE") {
+          const stepKey = `${update.step_index ?? ""}:${update.tool_name ?? ""}`;
+          if (!seenToolSteps.has(stepKey)) {
+            seenToolSteps.add(stepKey);
+            const summary = summarizeToolStep(update, isReview);
+            if (summary) {
+              const safeThreadId =
+                requestedSessionId && streamedThreadId && streamedThreadId !== requestedSessionId
+                  ? null
+                  : streamedThreadId;
+              emitProgress(options.onProgress, summary.message, summary.phase, {
+                threadId: safeThreadId,
+                agentPid
+              });
+            }
+          }
+        }
+        return;
+      }
+
+      if (parsed.event === "result" && parsed.result && typeof parsed.result === "object") {
+        streamedEnvelope = parsed.result;
+      }
+    }
 
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
       stdout += chunk;
+      lineBuffer += chunk;
+      const parts = lineBuffer.split(/\r?\n/);
+      lineBuffer = parts.pop() ?? "";
+      for (const part of parts) {
+        handleStreamLine(part);
+      }
     });
     child.stderr.on("data", (chunk) => {
       stderr += chunk;
@@ -453,13 +1008,24 @@ export function runHeadlessAgent(cwd, options = {}) {
     });
 
     child.on("close", (code, signal) => {
-      const envelope = parseEnvelope(stdout);
-      let status = code ?? (signal ? 1 : 0);
+      if (lineBuffer.trim()) {
+        handleStreamLine(lineBuffer);
+      }
+
+      const exitStatus = code ?? (signal ? 1 : 0);
+      // Graceful fallback for older agy builds that predate `--settings`.
+      if (options.readOnly && options.hardReadOnly !== false && isUnsupportedSettingsFlagError(exitStatus, stderr)) {
+        runHeadlessAgent(cwd, { ...options, hardReadOnly: false }).then(resolve, reject);
+        return;
+      }
+
+      const envelope = streamedEnvelope ?? parseEnvelope(stdout);
+      let status = exitStatus;
       let stderrText = stderr;
       let threadId =
-        envelope && typeof envelope.conversation_id === "string" && envelope.conversation_id.trim()
+        (envelope && typeof envelope.conversation_id === "string" && envelope.conversation_id.trim()
           ? envelope.conversation_id.trim()
-          : null;
+          : null) ?? streamedThreadId;
 
       // A failed run still prints an envelope on stdout and leaves stderr
       // empty, so the envelope status is as authoritative as the exit code.
@@ -496,6 +1062,8 @@ export function runHeadlessAgent(cwd, options = {}) {
         agentPid,
         finalMessage,
         structuredOutput: envelope?.structured_output ?? null,
+        usage: envelope?.usage ?? null,
+        durationSeconds: envelope?.duration_seconds ?? null,
         envelope,
         args,
         binary

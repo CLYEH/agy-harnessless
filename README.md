@@ -1,8 +1,73 @@
-# Antigravity ↔ Claude Code Bridge
+# agy-harnessless
 
-Bridge the [Antigravity CLI](https://github.com/google-antigravity/antigravity-cli) (`agy`) into Claude Code for review, critique, delegation, and session transfer.
+> **Unofficial community project:** Independent open-source bridge — not affiliated with, endorsed by, or sponsored by Google, Anthropic, OpenAI, or xAI. See [Terms, Safety & Disclosures](#terms-safety--disclosures).
 
-This repository is a Claude Code marketplace plugin that shells out to the real `agy` binary. Run status, results, and stop are owned by the plugin (PID + log files). There is no app-server broker.
+Break the [Antigravity CLI](https://github.com/google-antigravity/antigravity-cli) (`agy`) out of harness silos — a zero-dependency bridge for **Claude Code**, **OpenAI Codex**, and **any `SKILL.md` harness** (hardened reviews, adversarial critique, multimodal audio/video/OCR/image-gen, and cross-workspace session resume).
+
+This repository packages a dual-host marketplace plugin (`.claude-plugin/marketplace.json` for Claude Code and `.agents/plugins/marketplace.json` for Codex), five portable Agent Skills (`plugins/agy/codex-skills/`), and a zero-dependency `agy-bridge` Node CLI that shells out directly to the unmodified local `agy` binary. Run status, results, and stop are owned by the bridge (PID + log files). There is no app-server broker, proxy, or credential shim.
+
+## Core capabilities
+
+### 1. Native multimodal & `agy` ecosystem offload
+
+Most terminal coding harnesses handle text and static images, but cannot natively transcribe audio, inspect video frame-by-frame, OCR image-only PDFs, or generate images. Because this bridge invokes the local `agy` CLI with your existing setup, any calling harness can hand off those jobs directly:
+
+- **Audio, video, and scanned PDFs (read-only):** transcribe `.wav`/`.mp3`, describe `.mp4` clips with timestamps, or OCR image-only PDFs—optionally paired with `--json-schema` when you want structured JSON back instead of prose.
+- **Image generation (`--write`):** generate or save image assets via `agy`'s `generate_image` tool directly into a target folder.
+- **External media paths:** if a file sits outside the current git repository, pass `--add-dir <folder>` (repeatable) so headless `agy` can read it without copying files into your repo.
+- **Installed `agy` tools:** the same delegation path also reaches tools already configured in your local `agy` (Google Grounded `search_web`, Google Workspace skills such as Docs/Drive/Sheets/Slides, Chrome DevTools, Android CLI, Firebase, etc.).
+
+Leave `--model` unset for audio, video, and image generation—those require `agy`'s default Gemini model (non-Gemini models either reject audio or fall back to writing scripts). In Codex and other `SKILL.md` harnesses, `$agy-media` encodes these rules automatically.
+
+```bash
+agy-bridge run --add-dir ./recordings "Transcribe ./recordings/call.wav with timestamps"
+agy-bridge run --add-dir ./docs --json-schema ./invoice.schema.json "Extract line items from ./docs/scan.pdf"
+agy-bridge run --write "Use generate_image to create a flat checkmark icon at ./assets/check.png"
+```
+
+### 2. Hardened read-only reviews, adversarial critique & multi-repo context
+
+Calling a second model for review is only useful if it does not edit your working tree behind your back and can actually see the right code.
+
+- **Four-layer read-only protection:** on `agy 1.5+`, read-only runs (`review`, `critique`, `import`, and `run` without `--write`) pass ephemeral `--settings '{"permissions":{"deny":["write_file(*)","edit_file(*)"]}}'` (never saved to your global `settings.json`), which hard-blocks file-write tools at the harness layer even if your global setting is `always-proceed`. On older `agy` builds that predate `--settings`, the bridge retries automatically without it and keeps the remaining three layers: `--mode plan --sandbox`, an explicit READ-ONLY prompt preamble, and a pre/post `git status --porcelain` check that warns loudly if anything in the working tree changed.
+- **Adversarial critique with enforced JSON schema:** `critique` runs a skeptical design/risk prompt against either uncommitted working-tree changes or a branch diff (`--base <ref>`) and validates output through `--json-schema` (`verdict`, severity-ordered `findings` with file paths and line ranges, `next_steps`). You can also pass `--json-schema <json-or-file>` to arbitrary `run` calls.
+- **Multi-repo context:** headless `agy` ignores process `cwd` unless `--add-dir` is passed. The bridge always mounts the target workspace and accepts repeatable `--add-dir <dir>` flags so reviews and critiques can cross-check a companion backend, frontend, or shared spec repo in the same run.
+
+```bash
+agy-bridge review --wait --base main --add-dir ../api-contracts
+agy-bridge critique --wait --effort xhigh "check retry idempotency and lock ordering"
+```
+
+### 3. Cross-workspace local session search & verified resume
+
+`agy` keeps saved conversations across every directory you have worked in, not just the current repo. Instead of hunting through terminal history for a UUID:
+
+- **Search across all directories:** `conversations` queries `agy conversations list` (sorted newest-first) and filters by title or ID. If a session was untitled or the keyword only appeared mid-thread, pass `--deep` to scan saved `transcript.jsonl` files under `AGY_HOME` and return matching snippets.
+- **Resume any conversation in any workspace:** pass `--conversation <id>` (or `-r <id>`) to `run`, together with `--cwd <repo>` when the resumed thread belongs to a different directory.
+- **No silent context loss:** `agy` itself does not error on an unknown `--conversation <id>`—it prints a warning and opens a brand-new thread. The bridge compares the returned conversation ID against the requested one and fails the run (without adopting the new ID) if they do not match.
+
+```bash
+agy-bridge conversations --query "floor plan"
+agy-bridge conversations --query "rate limiter" --deep
+agy-bridge run --conversation <id> --cwd ../other-repo --write "finish the remaining patch"
+```
+
+### 4. One zero-dependency bridge across Claude Code, Codex & any `SKILL.md` harness
+
+The entire runtime is plain Node.js stdlib (`>= 18.18`, zero npm dependencies) with no background daemon, no HTTP broker, and no credential proxy—every command spawns the unmodified local `agy` executable directly with `shell: false`.
+
+- **Claude Code:** native marketplace plugin (`.claude-plugin/marketplace.json`) with `/agy:*` slash commands, the `agy:agy-delegate` subagent, and `SessionStart`/`SessionEnd` hooks.
+- **OpenAI Codex:** native marketplace plugin (`.agents/plugins/marketplace.json` + `.codex-plugin/plugin.json`) exposing 5 isolated skills under `plugins/agy/codex-skills/` without polluting Claude Code's skill list.
+- **Any `SKILL.md` harness (Cursor, Windsurf, OpenCode, Gemini CLI, Cline, Roo Code) or plain shell:** the same 5 skills auto-resolve the bridge in order (`../../scripts/agy-bridge.mjs` → `AGY_BRIDGE_SCRIPT` → global `agy-bridge` on `PATH`), so standalone skill installs work without a plugin system.
+
+### Other capabilities
+
+- **Live streaming progress (`stream-json`):** captures `conversation_id` immediately from `agy`'s `init` event and streams active tool steps (`investigating`, `editing`, `verifying`, `reviewing`) into run logs while jobs are in flight.
+- **Plugin-owned background runs & safe cancellation:** `--background` spawns a detached worker tracking both `bridgePid` and `agentPid`; `stop` terminates both process trees (Windows `taskkill` with liveness re-check; POSIX process-group `SIGTERM` → `SIGKILL`) and claims `cancelled` under a locked CAS with stale-lock recovery.
+- **Quota, model & agent inspection:** built-in `usage`, `models [--query]`, and `agents` subcommands with both Markdown tables and `--json` output.
+- **Full reasoning effort range:** forwards `--effort` across `low`, `medium`, `high`, `xhigh`, and `max`.
+- **Custom & remote agent routing:** optional `--agent <name>`, `--remote-agent`, and `--project <id-or-name>` flags on `run`.
+- **Claude session transfer (`/agy:import`):** renders a Markdown digest of a Claude Code JSONL transcript (honoring `CLAUDE_CONFIG_DIR`) into a fresh read-only `agy` conversation and returns its `agy --conversation <id>` resume command.
 
 ## Requirements
 
@@ -26,10 +91,12 @@ Then run `agy` once interactively to log in (SSH sessions print an authorization
 
 ## Install
 
+### Claude Code
+
 Add the marketplace in Claude Code:
 
 ```text
-/plugin marketplace add CLYEH/agy-plugin-cc
+/plugin marketplace add CLYEH/agy-harnessless
 ```
 
 Install the plugin:
@@ -44,14 +111,14 @@ Reload plugins:
 /reload-plugins
 ```
 
-### Local install (from a clone)
+#### Local install in Claude Code (from a clone)
 
 From this repository root (path must be absolute):
 
 ```bash
 # bash / zsh: resolve an absolute path to this clone, then add it as a local marketplace
 claude plugin marketplace add "$(pwd)"
-# example: claude plugin marketplace add /absolute/path/to/agy-plugin-cc
+# example: claude plugin marketplace add /absolute/path/to/agy-harnessless
 
 # Install the plugin from that marketplace
 claude plugin install agy@antigravity-cli
@@ -60,12 +127,116 @@ claude plugin install agy@antigravity-cli
 ```powershell
 # Windows PowerShell
 claude plugin marketplace add (Get-Location).Path
-# example: claude plugin marketplace add C:\src\agy-plugin-cc
+# example: claude plugin marketplace add C:\src\agy-harnessless
 
 claude plugin install agy@antigravity-cli
 ```
 
 Or, when Claude Code is already open, use `/plugin` and add the local marketplace path, then install `agy@antigravity-cli`.
+
+### OpenAI Codex
+
+Add the marketplace from GitHub and install `agy`:
+
+```bash
+codex plugin marketplace add CLYEH/agy-harnessless
+codex plugin add agy@antigravity-cli
+```
+
+#### Local install in Codex (from a clone)
+
+From this repository root:
+
+```bash
+# macOS / Linux (bash / zsh)
+codex plugin marketplace add "$(pwd)"
+codex plugin add agy@antigravity-cli
+```
+
+```powershell
+# Windows PowerShell
+codex plugin marketplace add (Get-Location).Path
+codex plugin add agy@antigravity-cli
+```
+
+Restart your Codex session after installing so the bundled skills are loaded.
+
+#### Codex skills
+
+The Codex manifest (`plugins/agy/.codex-plugin/plugin.json`) exposes five dedicated skills from `plugins/agy/codex-skills/` that call the same Node bridge runtime (`plugins/agy/scripts/agy-bridge.mjs`):
+
+| Skill | Purpose |
+| --- | --- |
+| `$agy` | Check readiness (`check`), inspect quota (`usage`), list models (`models`) and agents (`agents`), search saved local conversations (`conversations`), list/wait on runs (`runs`), inspect stored results (`show`), and stop active runs (`stop`) |
+| `$agy-review` | Read-only code review of uncommitted working-tree changes or branch diffs (supports repeatable `--add-dir`) |
+| `$agy-critique` | Adversarial design & risk critique with schema-validated structured findings |
+| `$agy-delegate` | Delegate debugging, implementation (`--write`), cross-workspace conversation search/resume (`--conversation <id>`), structured extraction (`--json-schema`), Google Grounded search, Google Workspace, or custom/remote agents |
+| `$agy-media` | Native Gemini multimodal tasks: audio transcription, video understanding, scanned PDF OCR, screenshot inspection, and image generation (`generate_image`) |
+
+### Other Agent Skills Harnesses (No Plugin Support)
+
+Any harness that supports `SKILL.md` (or plain shell tool execution) can use the exact same 5 universal skills in `plugins/agy/codex-skills/` and the full bridge runtime without a plugin system.
+
+#### Step 1 — Make `agy-bridge` reachable
+
+Choose one of two setups:
+
+- **Option A — Global `agy-bridge` CLI on `PATH` (recommended for standalone skill copies):**
+  ```bash
+  npm install -g git+https://github.com/CLYEH/agy-harnessless.git
+  # or from a local clone:
+  npm link
+  ```
+- **Option B — Local clone without global npm install:**
+  Clone the repo and either point your harness's skill directory directly at `<clone>/plugins/agy/codex-skills/` (so relative `../../scripts/agy-bridge.mjs` works automatically), or set `AGY_BRIDGE_SCRIPT` to `<clone>/plugins/agy/scripts/agy-bridge.mjs`.
+
+#### Step 2 — Install the 5 skills into your harness
+
+| Harness | Project-scoped skills directory | User/global skills directory |
+| --- | --- | --- |
+| **Universal (Agent Skills / `npx skills`)** | `.agents/skills/` | `~/.agents/skills/` |
+| **Cursor** | `.cursor/skills/` | `~/.cursor/skills/` |
+| **Windsurf** | `.windsurf/skills/` | `~/.codeium/windsurf/skills/` |
+| **OpenCode** | `.opencode/skills/` (also reads `.agents/skills/`) | `~/.config/opencode/skills/` |
+| **Gemini CLI** | `.gemini/skills/` (also reads `.agents/skills/`) | `~/.gemini/skills/` |
+| **Cline** | `.cline/skills/` | `~/.cline/skills/` |
+| **Roo Code** | `.roo/skills/` | `~/.roo/skills/` |
+
+Copy all five skill folders from a clone of this repo into the target directory above:
+
+```bash
+# macOS / Linux (example: user-wide ~/.agents/skills; swap target dir for Cursor/Windsurf/etc.)
+mkdir -p ~/.agents/skills
+cp -R plugins/agy/codex-skills/* ~/.agents/skills/
+```
+
+```powershell
+# Windows PowerShell (example: user-wide ~\.agents\skills; swap target dir for Cursor/Windsurf/etc.)
+New-Item -ItemType Directory -Force "$HOME\.agents\skills" | Out-Null
+Copy-Item -Recurse -Force "plugins\agy\codex-skills\*" "$HOME\.agents\skills\"
+```
+
+Or with the `skills` CLI (after Step 1 Option A):
+
+```bash
+npx skills add CLYEH/agy-harnessless/plugins/agy/codex-skills
+```
+
+Each universal `SKILL.md` resolves the bridge automatically in order: `../../scripts/agy-bridge.mjs` → `AGY_BRIDGE_SCRIPT` → `agy-bridge` on `PATH`. All core capabilities (`check`, `usage`, `models`, `agents`, `conversations`, `review`, `critique`, `run`, `runs`, `show`, `stop`) work identically across harnesses; only Claude Code's automatic `SessionStart`/`SessionEnd` lifecycle hooks are Claude-specific.
+
+### Direct CLI / Scripts (No Agent Harness)
+
+After `npm install -g git+https://github.com/CLYEH/agy-harnessless.git` (or running `node plugins/agy/scripts/agy-bridge.mjs` from a clone), you can drive every command directly from your terminal or CI scripts:
+
+```bash
+agy-bridge check
+agy-bridge usage
+agy-bridge models
+agy-bridge conversations --query "auth" --deep
+agy-bridge review --wait --base main
+agy-bridge critique --wait --effort xhigh "focus on failure modes"
+agy-bridge run --write "fix the failing test"
+```
 
 ## Check readiness
 
@@ -95,10 +266,10 @@ Read-only review of local git state:
 Runs:
 
 ```bash
-agy -p <prompt> --add-dir <workspace> --output-format json --mode plan --sandbox --print-timeout 30m
+agy -p <prompt> --add-dir <workspace> [--add-dir <extra>...] --output-format stream-json --mode plan --sandbox --settings '{"permissions":{"deny":["write_file(*)","edit_file(*)"]}}' --print-timeout 30m
 ```
 
-The working directory is the reviewed workspace (set at spawn time; `agy` has no `--cwd` flag). Optional: pass `--model` / `--effort` (`low`|`medium`|`high`). If omitted, agy chooses defaults.
+The working directory is the reviewed workspace (set at spawn time; `agy` has no `--cwd` flag). Optional: pass repeatable `--add-dir <dir>` for multi-repo context, and `--model` / `--effort` (`low`|`medium`|`high`|`xhigh`|`max`). If omitted, agy chooses defaults.
 
 ### `/agy:critique`
 
@@ -113,10 +284,10 @@ Same target selection as review, with a design/risk critique prompt and structur
 Runs:
 
 ```bash
-agy -p <prompt> --add-dir <workspace> --output-format json --json-schema <schema> --mode plan --sandbox --print-timeout 30m
+agy -p <prompt> --add-dir <workspace> [--add-dir <extra>...] --output-format stream-json --json-schema <schema> --mode plan --sandbox --settings '{"permissions":{"deny":["write_file(*)","edit_file(*)"]}}' --print-timeout 30m
 ```
 
-Optional: same `--model` / `--effort` flags as review.
+Optional: same `--add-dir`, `--model`, and `--effort` (`low`|`medium`|`high`|`xhigh`|`max`) flags as review.
 
 ### `/agy:delegate`
 
@@ -125,6 +296,8 @@ Delegate investigation or implementation to Antigravity via the `agy:agy-delegat
 ```text
 /agy:delegate investigate the flaky test in auth
 /agy:delegate --resume apply the top fix
+/agy:delegate --conversation <id> continue from our earlier findings
+/agy:delegate --conversation <id> --cwd /path/to/other-repo apply the remaining patch
 /agy:delegate --model gemini-3.6-flash-high --effort high fix the race
 ```
 
@@ -137,7 +310,18 @@ Write policy layering:
 
 - Direct `node …/agy-bridge.mjs run "…"` is therefore read-only (best-effort) unless `--write` is passed.
 - `--write` maps to `agy --dangerously-skip-permissions`. `agy` cannot hard-enforce read-only per invocation: headless runs have no approver, and the mode/sandbox flags plus the bridge's READ-ONLY prompt preamble are best-effort, not a hard boundary. The bridge also runs post-run change detection and prints `Warning: this read-only run modified files:` if a read-only run touched the working tree anyway — it never reverts the change. agy's [permissions documentation](https://antigravity.google/docs/cli/permissions) describes `permissions.deny` rules such as `write_file(<path or *>)` in `~/.gemini/antigravity-cli/settings.json`, which would apply to all of a user's agy sessions. This project has not verified those deny rules against the real CLI — test a rule yourself before relying on it for a hard guarantee.
-- `--resume` / `--resume-last` continues the last stored Antigravity conversation id via `agy --conversation <id>`.
+- `--resume` / `--resume-last` continues the last stored Antigravity conversation id in this repository via `agy --conversation <id>`.
+- `--conversation <id>` (alias `-r <id>`) resumes any specific local Antigravity conversation id (including sessions started outside this repository); combine with `--cwd <dir>` to scope `--add-dir` to another workspace.
+- Repeatable `--add-dir <dir>` mounts additional directories (companion repositories, shared specs, or external media folders) into the headless `agy` workspace.
+- `--json-schema <json-or-file>` enforces schema-validated JSON output on arbitrary `run` delegations (e.g., structured OCR, video logging, or codebase audits).
+- `--agent <name>`, `--remote-agent`, and `--project <id-or-name>` route `run` to custom or remote Antigravity agents when explicitly requested.
+- Inspect quota usage, models, custom agents, and saved local conversations across all directories directly via the bridge:
+  ```bash
+  node plugins/agy/scripts/agy-bridge.mjs usage [--json]
+  node plugins/agy/scripts/agy-bridge.mjs models [--query <text>] [--json]
+  node plugins/agy/scripts/agy-bridge.mjs agents [--json]
+  node plugins/agy/scripts/agy-bridge.mjs conversations [--query <text>] [--deep] [--limit <n>|--all] [--json]
+  ```
 - Prefer bridge `--background` for long work so runs record both `bridgePid` (Node worker) and `agentPid` (agy child).
 - `/agy:stop` terminates **both** process trees when present (agent then bridge/worker).
 - If you do not pass `--model` or `--effort`, agy chooses its own defaults.
@@ -163,6 +347,7 @@ Transfer the current Claude Code transcript into a new Antigravity conversation:
 ```text
 /agy:import
 /agy:import --source ~/.claude/projects/.../session.jsonl
+/agy:import --model gemini-3.6-flash-high --effort high
 ```
 
 `agy` has no session import, so this is a best-effort transfer of the visible conversation: the bridge renders the Claude transcript (user and assistant turns; tool outputs are not replayed) into a Markdown digest, starts a read-only `agy` conversation with it as context, and asks for a one-paragraph summary. The output includes the new conversation id and the resume hint `agy --conversation <id>`.
@@ -176,7 +361,7 @@ List active and recent plugin-owned runs:
 /agy:runs <run-id> --wait
 ```
 
-The conversation id (and its resume hint) is not available until the run finishes, because `agy` only reports it in the final JSON envelope.
+The conversation id and live tool/step progress stream in real time via `--output-format stream-json`, so active background runs display their conversation id and current phase as soon as `agy` emits its `init` event.
 
 ### `/agy:show`
 
@@ -203,38 +388,60 @@ Kills every distinct pid among `agentPid` (detached agy child) and `bridgePid` /
 | Variable | Purpose |
 | --- | --- |
 | `AGY_BINARY` | Optional override for the `agy` executable |
+| `AGY_BRIDGE_SCRIPT` | Optional absolute path override to `agy-bridge.mjs` for standalone skill installs in non-plugin harnesses |
+| `AGY_HOME` | Optional override for Antigravity CLI home directory used by `conversations --deep` (defaults to `~/.gemini/antigravity-cli`) |
 | `AGY_PRINT_TIMEOUT` | Go duration passed as `--print-timeout` (default `30m`; e.g. `45m`, `1h`) |
 | `AGY_CC_SESSION_ID` | Claude session id (set by SessionStart hook) |
 | `AGY_CC_TRANSCRIPT_PATH` | Claude transcript path (set by SessionStart hook) |
-| `CLAUDE_PLUGIN_ROOT` | Plugin install root (host) |
-| `CLAUDE_PLUGIN_DATA` | Plugin data root; state lives under `.../state` |
+| `CLAUDE_PLUGIN_ROOT` | Plugin install root (Claude Code host) |
+| `CLAUDE_PLUGIN_DATA` | Plugin data root (Claude Code host); state lives under `.../state` |
+| `AGY_PLUGIN_DATA` | Optional host-neutral plugin data root fallback (useful for Codex or direct CLI runs) when `CLAUDE_PLUGIN_DATA` is unset |
 | `CLAUDE_ENV_FILE` | Host env file for session hooks |
 | `CLAUDE_PROJECT_DIR` | Project directory from the host |
 | `CLAUDE_CONFIG_DIR` | Honored when locating Claude transcripts (defaults to `~/.claude`) |
 
-State fallback when `CLAUDE_PLUGIN_DATA` is unset: `$TMPDIR/agy-cc-runs` (Node's `os.tmpdir()`, so `%TEMP%` on Windows).
+State fallback when both `CLAUDE_PLUGIN_DATA` and `AGY_PLUGIN_DATA` are unset: `$TMPDIR/agy-cc-runs` (Node's `os.tmpdir()`, so `%TEMP%` on Windows).
 
 ## Differences from the Grok Build plugin
 
 This plugin is a port of xAI's [grok-build-plugin-cc](https://github.com/xai-org/grok-build-plugin-cc). The command surface, run lifecycle, and state files are the same; the `agy` CLI forces these deltas:
 
 - `/agy:import` is a transcript **transfer**, not a session import. `agy` cannot ingest a Claude session file, so the bridge sends a digest of the visible conversation into a new conversation. Tool outputs are not replayed.
-- The conversation id is known only after a run completes. `agy` has no way to pre-assign an id, so `/agy:runs` cannot show a conversation id while a run is active; the id and the resume hint appear once it finishes.
-- Read-only runs (review, critique, delegate without `--write`) use `--mode plan --sandbox`. Write runs (`--write`) use `--dangerously-skip-permissions`.
-- Read-only is best-effort, not hard-enforced. `agy` has no per-invocation read-only guarantee: the bridge combines `--mode plan --sandbox` with a READ-ONLY prompt preamble and post-run change detection (a `git status --porcelain --untracked-files=all` snapshot before and after the run). Gitignored files are not compared, so a change to an ignored path (`.env`, `dist/`, `node_modules`, ...) is never reported. If the working tree differs anyway, the bridge prints `Warning: this read-only run modified files:`, lists the paths, and adds a second line, `Something else may have written them during the run; check git diff before trusting the result.` — the warning means files changed during the run, not necessarily that agy wrote them; another process could be the author, so check `git diff`. The bridge never reverts them. For a hard guarantee, add `permissions.deny` rules in `~/.gemini/antigravity-cli/settings.json`.
+- The conversation id and live progress stream via `--output-format stream-json`: `agy` cannot pre-assign a UUID before spawn, so `/agy:runs` shows `pending` briefly until `agy`'s `init` event arrives (typically within a second), and streams tool/phase progress into the run log while the job is active.
+- Read-only runs (review, critique, delegate without `--write`, import) combine four layers: ephemeral `--settings '{"permissions":{"deny":["write_file(*)","edit_file(*)"]}}'` (verified on `agy 1.5+` to hard-block file writes at the harness layer without modifying global settings; automatically falls back on older `agy` builds that predate `--settings`), `--mode plan --sandbox`, a READ-ONLY prompt preamble, and post-run change detection (`git status --porcelain --untracked-files=all`). Gitignored files are not compared; if the working tree differs anyway, the bridge prints `Warning: this read-only run modified files:`, lists the paths, and adds `Something else may have written them during the run; check git diff before trusting the result.` — it never reverts changes. Write runs (`--write`) use `--dangerously-skip-permissions`.
 - Task text beginning with `/` may be interpreted by `agy` as a slash command rather than plain prompt text (for example in `/agy:delegate`). The bridge does not pass `--disable-slash-commands`; avoid starting delegate task text with `/` if you want it treated literally.
 - `AGY_PRINT_TIMEOUT` controls the `--print-timeout` passed to every run (default `30m`; the CLI default of 5 minutes is too short for large reviews).
-- Every run uses `--output-format json` so the conversation id can be captured; plain-text results are rendered from the envelope's `response`.
+- Every run uses `--output-format stream-json` (falling back seamlessly if a single-line `json` envelope is returned) so `conversation_id` and tool progress are captured live; plain-text results are rendered from the final `result` envelope's `response`.
 - Every run also passes `--add-dir <workspace>`. Headless `agy` has no active workspace from the process `cwd` alone, so without this flag it cannot see the repo being reviewed, critiqued, or delegated into.
 - A failed run exits `1` with an `ERROR` envelope on stdout; the bridge reports the envelope's `error` string as the run's error message.
 - Resuming an unknown conversation id is reported as a failure. `agy` itself does not error on an unknown `--conversation <id>` — it silently starts a new conversation — so the bridge compares the returned conversation id against the requested one and reports a mismatch instead of adopting the new id.
 
-Note: `--sandbox` is accepted but is a no-op on Windows. `agy` does not hard-enforce read-only for any invocation on any platform; `--mode plan` makes writes unlikely but not impossible, so treat it as a strong default, not a guarantee (see "Differences from the Grok Build plugin" above).
+Note: `--sandbox` is accepted but is a no-op on Windows. On `agy 1.5+`, read-only runs enforce ephemeral `--settings` deny rules (`write_file(*)`, `edit_file(*)`) at the harness layer without modifying global settings; older `agy` builds automatically fall back to `--mode plan --sandbox` + READ-ONLY preamble + post-run change detection.
+
+## Terms, Safety & Disclosures
+
+- **Unofficial project & trademarks:** This repository is an independent, community-maintained open-source project. It is **not** affiliated with, endorsed by, or sponsored by Google (Antigravity / Gemini), Anthropic (Claude Code), OpenAI (Codex), or xAI. All product names and trademarks belong to their respective owners.
+- **Google Antigravity Terms compliance:** Your use of `agy` through this bridge is governed by the [Google Antigravity Terms of Service](https://antigravity.google/terms/) and your own account quotas and rate limits.
+  - This bridge only invokes the **unmodified official `agy` CLI** locally via documented flags (`-p`, `--output-format`, `--add-dir`, `--mode`, `--settings`, `--conversation`, `models`, `usage`, `agents`, `conversations list`).
+  - It **never** reads OS keyrings, extracts or forwards OAuth tokens, modifies the `agy` runtime, or exposes a model-proxy API.
+  - This tool is for individual local use with your own authenticated session only. Do **not** use or adapt it to share, pool, or resell individual subscription entitlements or to proxy model inference for third-party services.
+- **Autonomous execution & user responsibility:** Under the Antigravity Terms, you are solely responsible for actions taken by autonomous AI agents on your machine.
+  - `--write` (and `/agy:delegate` by default) passes `--dangerously-skip-permissions` to `agy`, auto-approving file edits and shell commands without interactive prompts. Run write-capable delegations only in repositories backed by version control (Git) and review `git diff` afterward.
+  - Read-only runs (`review`, `critique`, `import`, and `run` without `--write`) apply ephemeral `--settings` file-write deny rules on `agy 1.5+` plus post-run working-tree change detection, but cannot guarantee prevention of every possible external side effect (such as network calls or commands outside file-write tools).
+- **Data sent to Antigravity & local history disclosure:**
+  - Invoking this bridge shares local repository context with your local `agy` CLI (which transmits context to Antigravity services according to your Antigravity settings): the workspace directory and any `--add-dir` directories, git diffs and small untracked text files, visible Claude conversation digests (`/agy:import`), and referenced multimodal media files. Avoid running against confidential or regulated repositories unless permitted by your organization's policies.
+  - `conversations` (and especially `conversations --deep`) reads saved local conversation titles and `transcript.jsonl` snippets under `AGY_HOME` (`~/.gemini/antigravity-cli`) and returns matches to the calling agent. Be mindful if past local conversations contain secrets, tokens, or sensitive prompts.
+- **No warranty:** Provided "AS IS" under the Apache-2.0 License without warranty of any kind. Maintainers are not liable for data loss, unintended file edits, quota consumption, account enforcement actions, or upstream CLI changes.
 
 ## Development
 
 ```bash
-npm test
+npm run validate              # validate manifests, paths, version sync, and JS syntax
+npm test                      # run full test suite
+npm test -- codex             # run matching test file(s)
+npm run check-version         # check package.json, Claude, and Codex manifests stay in sync
+node plugins/agy/scripts/agy-bridge.mjs --help
+node plugins/agy/scripts/agy-bridge.mjs --version
 ```
 
 Tests use Node's built-in test runner and a fake `agy` binary on `PATH`. Runtime code uses Node stdlib only.
