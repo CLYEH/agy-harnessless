@@ -117,7 +117,7 @@ The entire runtime is plain Node.js stdlib (`>= 18.18`, zero npm dependencies) w
 - **Quota, model & agent inspection:** built-in `usage`, `models [--query]`, and `agents` subcommands with both Markdown tables and `--json` output.
 - **Full reasoning effort range:** forwards `--effort` across `low`, `medium`, `high`, `xhigh`, and `max`.
 - **Custom & remote agent routing:** optional `--agent <name>`, `--remote-agent`, and `--project <id-or-name>` flags on `run`.
-- **Cross-agent session & context handoff (`/agy:import` / `$agy-import`):** transfers conversations or synthesized context from Claude Code, Codex, Grok Build, Cursor, workspace files, or inline/stdin text into a fresh read-only `agy` conversation (streaming large prompts via `--input-format stream-json` stdin so Windows/POSIX command-line limits are never hit), and optionally auto-opens `agy` via `--open new-window|after-exit|current|app`.
+- **Cross-agent session & context handoff (`/agy:import` / `$agy-import`):** transfers conversations or synthesized context from Claude Code, Codex, Grok Build, Cursor, workspace files, or inline/stdin text into a fresh read-only `agy` conversation (streaming large prompts via `--input-format stream-json` stdin so Windows/POSIX command-line limits are never hit), and optionally auto-opens `agy` via `--open new-window|after-exit|current`.
 
 ## Requirements
 
@@ -399,7 +399,6 @@ Transfer the current conversation or context from Claude Code, Codex, Grok Build
 /agy:import
 /agy:import --open new-window
 /agy:import --open after-exit
-/agy:import --open app
 
 # From Codex, Grok Build, Cursor, or plain shell
 agy-bridge import --from codex --open new-window
@@ -412,9 +411,8 @@ agy-bridge import --from file --source ./handoff.md --open current
 - **`--open` modes:**
   - `none` (default): prints the conversation ID and `agy --conversation <id>`.
   - `new-window` (`new`, `window`, `terminal`): opens a new terminal window immediately running `agy --conversation <id>` in the target repo.
-  - `after-exit` (`on-exit`, `handoff`): spawns a lightweight watcher that opens `agy --conversation <id>` in a terminal window the moment the host agent process exits.
+  - `after-exit` (`on-exit`, `handoff`): spawns a lightweight watcher that tracks the real host agent process (`claude`, `codex`, `grok`, etc.) and opens `agy --conversation <id>` in a terminal window the moment it exits.
   - `current` (`here`, `same-terminal`): launches `agy --conversation <id>` directly in the current terminal when invoked from an interactive TTY; inside a non-TTY agent host, copies `agy --conversation <id>` to the clipboard and prints next steps.
-  - `app` (`desktop`, `gui`): attaches the imported conversation to any matching Antigravity project in `~/.gemini/config/projects/`, opens the Antigravity Desktop App on the workspace, and copies the full UTF-8 handoff context to the clipboard so you can press `Ctrl+V` immediately (Antigravity Desktop App does not currently expose a public CLI/URI flag to auto-open a CLI conversation or pre-fill its input box).
 
 ### `/agy:runs`
 

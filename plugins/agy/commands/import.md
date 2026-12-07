@@ -1,6 +1,6 @@
 ---
 description: Transfer the current session or context into a new Antigravity conversation and optionally auto-open agy
-argument-hint: "[--from <auto|claude|cursor|file|text>] [--source <path>] [--context <text>] [--open <none|new-window|after-exit|current|app>] [--model <model>] [--effort <low|medium|high|xhigh|max>] [--project <id-or-name>]"
+argument-hint: "[--from <auto|claude|cursor|file|text>] [--source <path>] [--context <text>] [--open <none|new-window|after-exit|current>] [--model <model>] [--effort <low|medium|high|xhigh|max>] [--project <id-or-name>]"
 disable-model-invocation: true
 allowed-tools: Bash(node:*)
 ---

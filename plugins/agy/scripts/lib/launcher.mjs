@@ -3,7 +3,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
-import { fileURLToPath } from "node:url";
 
 import { findBinaryOnPath, resolveAgyBinary } from "./agy.mjs";
 
@@ -13,8 +12,7 @@ export const SUPPORTED_OPEN_MODES = Object.freeze([
   "none",
   "new-window",
   "current",
-  "after-exit",
-  "app"
+  "after-exit"
 ]);
 
 export function normalizeOpenMode(value) {
@@ -36,9 +34,6 @@ export function normalizeOpenMode(value) {
   }
   if (normalized === "after-exit" || normalized === "on-exit" || normalized === "wait-exit" || normalized === "handoff") {
     return "after-exit";
-  }
-  if (normalized === "app" || normalized === "desktop" || normalized === "gui") {
-    return "app";
   }
   throw new Error(
     `Unsupported --open mode "${value}". Expected one of: ${SUPPORTED_OPEN_MODES.join(", ")}.`
@@ -130,34 +125,6 @@ export function copyToClipboard(text, options = {}) {
   } catch {
   }
   return false;
-}
-
-export function resolveDesktopAppTarget(options = {}) {
-  const platform = options.platform ?? process.platform;
-  const env = options.env ?? process.env;
-  const override = env?.AGY_APP_BINARY && String(env.AGY_APP_BINARY).trim();
-  if (override) {
-    return { command: override, exists: fs.existsSync(override) || Boolean(findBinaryOnPath(override, env, platform)) };
-  }
-  if (platform === "win32") {
-    const localAppData = env?.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
-    const candidates = [
-      path.join(localAppData, "Programs", "Antigravity", "Antigravity.exe"),
-      path.join(localAppData, "Programs", "Antigravity", "Antigravity IDE.exe")
-    ];
-    for (const candidate of candidates) {
-      if (fs.existsSync(candidate)) {
-        return { command: candidate, exists: true };
-      }
-    }
-    return { command: candidates[0], exists: false };
-  }
-  if (platform === "darwin") {
-    const appPath = "/Applications/Antigravity.app";
-    return { command: appPath, exists: fs.existsSync(appPath) };
-  }
-  const available = Boolean(findBinaryOnPath("antigravity", env, platform));
-  return { command: "antigravity", exists: available };
 }
 
 function hasWindowsTerminal(env, platform) {
@@ -439,74 +406,12 @@ tick();
   return child.pid ?? null;
 }
 
-export function resolveMatchingAgyProject(cwd, options = {}) {
-  const env = options.env ?? process.env;
-  const platform = options.platform ?? process.platform;
-  const projectsDir =
-    options.projectsDir ??
-    path.join(env?.GEMINI_HOME || path.join(os.homedir(), ".gemini"), "config", "projects");
-
-  if (!fs.existsSync(projectsDir)) {
-    return null;
-  }
-
-  const normalizedCwd = path.resolve(cwd);
-  const compareKey = platform === "win32" ? normalizedCwd.toLowerCase() : normalizedCwd;
-
-  let entries;
-  try {
-    entries = fs.readdirSync(projectsDir, { withFileTypes: true });
-  } catch {
-    return null;
-  }
-
-  for (const entry of entries) {
-    if (!entry.isFile() || !entry.name.endsWith(".json")) {
-      continue;
-    }
-    let parsed;
-    try {
-      parsed = JSON.parse(fs.readFileSync(path.join(projectsDir, entry.name), "utf8"));
-    } catch {
-      continue;
-    }
-    const id = typeof parsed?.id === "string" && parsed.id.trim() ? parsed.id.trim() : null;
-    const resources = parsed?.projectResources?.resources;
-    if (!id || !Array.isArray(resources)) {
-      continue;
-    }
-    for (const resource of resources) {
-      const uri = resource?.gitFolder?.folderUri ?? resource?.folder?.folderUri ?? resource?.folderUri;
-      if (typeof uri !== "string" || !uri.startsWith("file://")) {
-        continue;
-      }
-      let folderPath;
-      try {
-        folderPath = path.resolve(fileURLToPath(uri));
-      } catch {
-        continue;
-      }
-      const candidateKey = platform === "win32" ? folderPath.toLowerCase() : folderPath;
-      if (candidateKey === compareKey) {
-        return {
-          id,
-          name: typeof parsed.name === "string" && parsed.name.trim() ? parsed.name.trim() : id,
-          folderPath
-        };
-      }
-    }
-  }
-  return null;
-}
-
 export function launchConversation({
   mode,
   cwd,
   conversationId,
   binary,
   waitPid,
-  handoffText,
-  matchedProject,
   env = process.env,
   platform = process.platform,
   isTTY = Boolean(process.stdin.isTTY && process.stdout.isTTY),
@@ -626,52 +531,6 @@ export function launchConversation({
       message: copied
         ? `Current terminal is owned by the calling agent (non-TTY). Copied \`${resumeCommand}\` to your clipboard — exit the host agent and paste, or use \`--open after-exit\` / \`--open new-window\`.`
         : `Current terminal is owned by the calling agent (non-TTY). Exit the host agent and run \`${resumeCommand}\`, or use \`--open after-exit\` / \`--open new-window\`.`
-    };
-  }
-
-  if (normalizedMode === "app") {
-    const appTarget = resolveDesktopAppTarget({ platform, env });
-    // Copy the actual handoff prompt/context when provided so the user can
-    // press Ctrl+V directly inside Antigravity Desktop App's chat box.
-    const clipboardPayload = handoffText && String(handoffText).trim() ? String(handoffText).trim() : resumeCommand;
-    const clipboardKind = handoffText && String(handoffText).trim() ? "handoff-context" : "resume-command";
-    const copied = dryRun ? false : copyToClipboard(clipboardPayload, { platform, env });
-    const projectNote = matchedProject
-      ? ` Attached conversation to Antigravity project "${matchedProject.name}" (${matchedProject.id}).`
-      : "";
-    if (!appTarget.exists) {
-      return {
-        mode: "app",
-        launched: false,
-        status: "not-found",
-        copiedToClipboard: copied,
-        clipboardKind,
-        message: `Antigravity Desktop App was not found at ${appTarget.command} (set AGY_APP_BINARY to override).${projectNote}${copied ? ` Copied the ${clipboardKind === "handoff-context" ? "handoff context" : `\`${resumeCommand}\` command`} to your clipboard.` : ""}`
-      };
-    }
-    const launchCmd = platform === "darwin" ? "open" : appTarget.command;
-    const launchArgs = platform === "darwin" ? ["-a", appTarget.command, resolvedCwd] : [resolvedCwd];
-    if (!dryRun) {
-      spawnDetached(launchCmd, launchArgs, resolvedCwd, env);
-    }
-    return {
-      mode: "app",
-      launched: true,
-      status: dryRun ? "dry-run" : "launched",
-      launcher: "desktop-app",
-      command: launchCmd,
-      args: launchArgs,
-      copiedToClipboard: copied,
-      clipboardKind,
-      matchedProject: matchedProject ?? null,
-      message:
-        `Opened Antigravity Desktop App for ${resolvedCwd}.${projectNote} ` +
-        `Note: Antigravity Desktop App has no public CLI/URI flag to auto-open a CLI conversation or pre-fill its input box; ` +
-        (copied
-          ? clipboardKind === "handoff-context"
-            ? `the full handoff context has been copied to your clipboard — press Ctrl+V in Antigravity App to continue immediately (or run \`${resumeCommand}\` in a terminal).`
-            : `copied \`${resumeCommand}\` to your clipboard so you can also open the exact thread in \`agy\` CLI.`
-          : `run \`${resumeCommand}\` in a terminal to open the exact thread directly.`)
     };
   }
 

@@ -7,7 +7,7 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 import { parseArgs, splitRawArgumentString } from "./lib/args.mjs";
-import { launchConversation, normalizeOpenMode, resolveMatchingAgyProject } from "./lib/launcher.mjs";
+import { launchConversation, normalizeOpenMode } from "./lib/launcher.mjs";
 import { resolveTransferSource } from "./lib/session-transfer.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 import {
@@ -103,7 +103,7 @@ const SUBCOMMAND_USAGE = {
   run:
     "node scripts/agy-bridge.mjs run [--background|--wait] [--write] [--conversation <id>|--resume-last|--resume|--fresh] [--model <model>] [--effort <low|medium|high|xhigh|max>] [--add-dir <dir>...] [--json-schema <json-or-file>] [--agent <name>] [--remote-agent] [--project <id-or-name>] [--prompt-file <path>] [--cwd <dir>] [--json] [prompt]",
   import:
-    "node scripts/agy-bridge.mjs import [--from <auto|claude|...|cursor|file|text>] [--source <path>] [--context <text>] [--open <none|new-window|current|after-exit|app>] [--wait-pid <pid>] [--model <model>] [--effort <low|medium|high|xhigh|max>] [--project <id-or-name>] [--add-dir <dir>...] [--cwd <dir>] [--json] [context]",
+    "node scripts/agy-bridge.mjs import [--from <auto|claude|...|cursor|file|text>] [--source <path>] [--context <text>] [--open <none|new-window|current|after-exit>] [--wait-pid <pid>] [--model <model>] [--effort <low|medium|high|xhigh|max>] [--project <id-or-name>] [--add-dir <dir>...] [--cwd <dir>] [--json] [context]",
   runs:
     "node scripts/agy-bridge.mjs runs [run-id] [--wait] [--timeout-ms <ms>] [--all] [--cwd <dir>] [--json]",
   show: "node scripts/agy-bridge.mjs show [run-id] [--cwd <dir>] [--json]",
@@ -977,9 +977,6 @@ async function executeTransfer(cwd, options = {}) {
     source: options.source,
     context: options.context
   });
-  const matchedProject =
-    !options.project && openMode === "app" ? resolveMatchingAgyProject(cwd) : null;
-  const effectiveProject = options.project || matchedProject?.id || null;
   // agy cannot natively import external transcripts, so a digest of the visible
   // conversation/context is replayed as the opening prompt of a new read-only
   // Antigravity conversation.
@@ -990,24 +987,13 @@ async function executeTransfer(cwd, options = {}) {
     digest: transferSource.digest,
     model: options.model,
     effort: options.effort,
-    project: effectiveProject,
+    project: options.project,
     addDirs: options.addDirs
   });
   const unexpectedChanges = diffWorkingTreeSnapshots(snapshotBefore, collectWorkingTreeSnapshot(cwd), cwd);
   const resumeCommand = result.resumeCommand ?? (result.threadId ? `agy --conversation ${result.threadId}` : null);
   const deferCurrentTtyLaunch =
     openMode === "current" && Boolean(process.stdin.isTTY && process.stdout.isTTY) && !options.dryRun;
-
-  const appHandoffText =
-    openMode === "app"
-      ? [
-          `Continue from this transferred ${transferSource.sourceLabel} session (workspace: ${path.resolve(cwd)}):`,
-          result.summary ? `\n## Summary\n\n${result.summary}` : "",
-          transferSource.digest ? `\n## Transcript Context\n\n${transferSource.digest}` : ""
-        ]
-          .filter(Boolean)
-          .join("\n")
-      : null;
 
   let launch = {
     mode: openMode,
@@ -1021,8 +1007,6 @@ async function executeTransfer(cwd, options = {}) {
       cwd,
       conversationId: result.threadId,
       waitPid: options.waitPid,
-      handoffText: appHandoffText,
-      matchedProject,
       dryRun: Boolean(options.dryRun)
     });
   } else if (deferCurrentTtyLaunch && result.threadId) {

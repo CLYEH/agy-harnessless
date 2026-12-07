@@ -1,6 +1,6 @@
 ---
 name: agy-import
-description: Hand off the current coding-agent conversation or context (from Claude Code, Codex, Grok Build, Cursor, Windsurf, OpenCode, or any SKILL.md harness) into a fresh Antigravity CLI (agy) conversation and optionally auto-open agy in a new terminal window, after the current agent exits, in the current terminal, or in the Antigravity Desktop App. Use when the user asks to transfer/import context into agy, continue the current conversation in Antigravity, or open the current task in agy.
+description: Hand off the current coding-agent conversation or context (from Claude Code, Codex, Grok Build, Cursor, Windsurf, OpenCode, or any SKILL.md harness) into a fresh Antigravity CLI (agy) conversation and optionally auto-open agy in a new terminal window, after the current agent exits, or in the current terminal. Use when the user asks to transfer/import context into agy, continue the current conversation in Antigravity, or open the current task in agy.
 ---
 
 # Antigravity Session & Context Import (`$agy-import`)
@@ -21,20 +21,20 @@ Pick the best source mode for the current harness:
 
 - **Codex (auto-discovers latest workspace session under `~/.codex/sessions`):**
   ```bash
-  node "<BRIDGE>" import --from codex [--open new-window|after-exit|current|app]
+  node "<BRIDGE>" import --from codex [--open new-window|after-exit|current]
   ```
 - **Grok Build (auto-discovers latest `chat_history.jsonl` under `~/.grok/sessions`):**
   ```bash
-  node "<BRIDGE>" import --from grok [--open new-window|after-exit|current|app]
+  node "<BRIDGE>" import --from grok [--open new-window|after-exit|current]
   ```
 - **Claude Code (auto-reads active hook transcript or latest workspace JSONL):**
   ```bash
-  node "<BRIDGE>" import --from claude [--open new-window|after-exit|current|app]
+  node "<BRIDGE>" import --from claude [--open new-window|after-exit|current]
   ```
 - **Cursor / Windsurf / OpenCode / Cline / any other harness (inline context or workspace Markdown file):**
   Summarize the current conversation (goal, decisions, modified files, open questions, next step) and pass it via `--context` (or `--source <file-in-workspace>` or stdin):
   ```bash
-  node "<BRIDGE>" import --from cursor --context "<concise handoff summary>" [--open new-window|after-exit|current|app]
+  node "<BRIDGE>" import --from cursor --context "<concise handoff summary>" [--open new-window|after-exit|current]
   ```
 
 ## Auto-open modes (`--open`)
@@ -43,7 +43,6 @@ Pick the best source mode for the current harness:
 - `new-window` (aliases: `window`, `new`, `terminal`): opens a new interactive terminal window immediately running `agy --conversation <id>` in the target repo.
 - `after-exit` (aliases: `on-exit`, `wait-exit`, `handoff`): schedules a detached watcher that opens `agy --conversation <id>` in a terminal window the moment the host agent process exits.
 - `current` (aliases: `here`, `same-terminal`): launches `agy --conversation <id>` directly in the current terminal when run from an interactive TTY; when invoked from a non-TTY agent host, copies `agy --conversation <id>` to the clipboard and instructs the user.
-- `app` (aliases: `desktop`, `gui`): launches/focuses the Antigravity Desktop App on the workspace and copies `agy --conversation <id>` to the clipboard (Antigravity Desktop App currently has no public CLI/URI flag to jump straight to a CLI conversation ID).
 
 ## Output rules
 

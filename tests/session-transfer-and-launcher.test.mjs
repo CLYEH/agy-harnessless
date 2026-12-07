@@ -11,8 +11,7 @@ import {
   buildNewWindowLaunchSpec,
   launchConversation,
   normalizeOpenMode,
-  resolveHostWaitTarget,
-  resolveMatchingAgyProject
+  resolveHostWaitTarget
 } from "../plugins/agy/scripts/lib/launcher.mjs";
 import {
   buildCodexTranscriptDigest,
@@ -230,7 +229,7 @@ test("launcher validates modes, guards conversation IDs, and builds safe cross-p
   assert.equal(normalizeOpenMode("terminal"), "new-window");
   assert.equal(normalizeOpenMode("same-terminal"), "current");
   assert.equal(normalizeOpenMode("on-exit"), "after-exit");
-  assert.equal(normalizeOpenMode("desktop"), "app");
+  assert.throws(() => normalizeOpenMode("app"), /Unsupported --open mode/);
   assert.throws(() => normalizeOpenMode("invalid-mode"), /Unsupported --open mode/);
 
   const macSpec = buildNewWindowLaunchSpec({
@@ -305,26 +304,4 @@ test("resolveHostWaitTarget walks past ephemeral bash/cmd subshells and backgrou
   const explicit = resolveHostWaitTarget({ waitPid: 77777, ancestors: [] });
   assert.equal(explicit.pid, 77777);
   assert.equal(explicit.source, "explicit");
-});
-
-test("resolveMatchingAgyProject matches workspace folderUri from Antigravity project configs", () => {
-  const repo = makeTempDir();
-  const projectsDir = makeTempDir();
-  const folderUri = new URL(`file:///${repo.replace(/\\/g, "/").replace(/^\/+/, "")}`).href;
-  fs.writeFileSync(
-    path.join(projectsDir, "proj-123.json"),
-    JSON.stringify({
-      id: "proj-123",
-      name: "demo-project",
-      projectResources: {
-        resources: [{ gitFolder: { folderUri, allowWrite: true } }]
-      }
-    }),
-    "utf8"
-  );
-
-  const matched = resolveMatchingAgyProject(repo, { projectsDir });
-  assert.equal(matched?.id, "proj-123");
-  assert.equal(matched?.name, "demo-project");
-  assert.equal(resolveMatchingAgyProject(makeTempDir(), { projectsDir }), null);
 });
