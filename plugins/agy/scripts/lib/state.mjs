@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -116,16 +117,35 @@ function writeFileAtomic(filePath, content) {
   }
 }
 
-/** Liveness probe for the pid recorded in a lock file. EPERM/EACCES means alive. */
+function isPosixZombie(pid) {
+  if (process.platform === "win32") {
+    return false;
+  }
+  try {
+    const result = spawnSync("ps", ["-p", String(pid), "-o", "stat="], {
+      encoding: "utf8",
+      windowsHide: true
+    });
+    if (result.error || result.status !== 0) {
+      return false;
+    }
+    const stat = String(result.stdout ?? "").trim().toUpperCase();
+    return Boolean(stat) && stat.includes("Z");
+  } catch {
+    return false;
+  }
+}
+
+/** Liveness probe for the pid recorded in a lock file. EPERM/EACCES means alive; POSIX zombies are dead. */
 function lockOwnerIsAlive(pid) {
   try {
     process.kill(pid, 0);
-    return true;
+    return !isPosixZombie(pid);
   } catch (error) {
     if (error?.code === "ESRCH") {
       return false;
     }
-    return true;
+    return !isPosixZombie(pid);
   }
 }
 

@@ -1,10 +1,60 @@
 # agy-harnessless
 
+[![CI](https://github.com/CLYEH/agy-harnessless/actions/workflows/test.yml/badge.svg)](https://github.com/CLYEH/agy-harnessless/actions/workflows/test.yml)
+[![Node](https://img.shields.io/badge/node-%3E%3D18.18-339933?logo=node.js&logoColor=white)](package.json)
+[![Dependencies](https://img.shields.io/badge/dependencies-0-blue)](package.json)
+[![License](https://img.shields.io/badge/license-Apache--2.0-lightgrey)](LICENSE)
+
+![agy-harnessless social preview](assets/social-preview.jpg)
+
 > **Unofficial community project:** Independent open-source bridge — not affiliated with, endorsed by, or sponsored by Google, Anthropic, or OpenAI. See [Terms, Safety & Disclosures](#terms-safety--disclosures).
 
 Break the [Antigravity CLI](https://github.com/google-antigravity/antigravity-cli) (`agy`) out of harness silos — a zero-dependency bridge for **Claude Code**, **OpenAI Codex**, and **any `SKILL.md` harness** (hardened reviews, adversarial critique, multimodal audio/video/OCR/image-gen, and cross-workspace session resume).
 
 This repository packages a dual-host marketplace plugin (`.claude-plugin/marketplace.json` for Claude Code and `.agents/plugins/marketplace.json` for Codex), five portable Agent Skills (`plugins/agy/codex-skills/`), and a zero-dependency `agy-bridge` Node CLI that shells out directly to the unmodified local `agy` binary. Run status, results, and stop are owned by the bridge (PID + log files). There is no app-server broker, proxy, or credential shim.
+
+## Quickstart
+
+Pick your harness (requires [Node.js `>= 18.18`](#requirements) and a logged-in [`agy` CLI](#requirements)):
+
+```bash
+# Claude Code (inside Claude Code)
+/plugin marketplace add CLYEH/agy-harnessless
+/plugin install agy@antigravity-cli
+
+# OpenAI Codex
+codex plugin marketplace add CLYEH/agy-harnessless
+codex plugin add agy@antigravity-cli
+
+# Cursor / Windsurf / OpenCode / Gemini CLI / Cline / Roo Code / shell
+npm install -g git+https://github.com/CLYEH/agy-harnessless.git
+npx skills add CLYEH/agy-harnessless/plugins/agy/codex-skills
+```
+
+## How it works
+
+```mermaid
+flowchart LR
+  subgraph Harnesses["Any Coding Harness"]
+    CC["Claude Code\n(/agy:* + hooks)"]
+    CX["OpenAI Codex\n($agy, $agy-media, ...)"]
+    SK["Cursor / Windsurf / OpenCode\nCline / Gemini CLI / Shell"]
+  end
+
+  B["agy-bridge\n(Node stdlib · 0 deps · PID/log state)"]
+  A["Official local `agy` CLI\n(unmodified · stream-json · --settings RO)"]
+
+  CC --> B
+  CX --> B
+  SK --> B
+  B --> A
+```
+
+| Approach | Official `agy` CLI (ToS-safe) | Hardened read-only | Audio / Video / OCR / Image-gen | Cross-repo search & resume | Zero deps / no proxy |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| Switching terminals manually | Yes | Manual | Manual copy/paste | Manual UUID lookup | Yes |
+| Unofficial OAuth / model proxy | No (violates ToS) | No | Usually stripped | No | No |
+| **agy-harnessless** | **Yes** | **Yes (`--settings` + diff check)** | **Yes (`$agy-media` / `--add-dir`)** | **Yes (`conversations --deep` + `-r`)** | **Yes** |
 
 ## Core capabilities
 
