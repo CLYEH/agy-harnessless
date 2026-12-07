@@ -1,6 +1,6 @@
 # agy-harnessless
 
-> **Unofficial community project:** Independent open-source bridge — not affiliated with, endorsed by, or sponsored by Google, Anthropic, OpenAI, or xAI. See [Terms, Safety & Disclosures](#terms-safety--disclosures).
+> **Unofficial community project:** Independent open-source bridge — not affiliated with, endorsed by, or sponsored by Google, Anthropic, or OpenAI. See [Terms, Safety & Disclosures](#terms-safety--disclosures).
 
 Break the [Antigravity CLI](https://github.com/google-antigravity/antigravity-cli) (`agy`) out of harness silos — a zero-dependency bridge for **Claude Code**, **OpenAI Codex**, and **any `SKILL.md` harness** (hardened reviews, adversarial critique, multimodal audio/video/OCR/image-gen, and cross-workspace session resume).
 
@@ -402,25 +402,14 @@ Kills every distinct pid among `agentPid` (detached agy child) and `bridgePid` /
 
 State fallback when both `CLAUDE_PLUGIN_DATA` and `AGY_PLUGIN_DATA` are unset: `$TMPDIR/agy-cc-runs` (Node's `os.tmpdir()`, so `%TEMP%` on Windows).
 
-## Differences from the Grok Build plugin
+## Notes
 
-This plugin is a port of xAI's [grok-build-plugin-cc](https://github.com/xai-org/grok-build-plugin-cc). The command surface, run lifecycle, and state files are the same; the `agy` CLI forces these deltas:
-
-- `/agy:import` is a transcript **transfer**, not a session import. `agy` cannot ingest a Claude session file, so the bridge sends a digest of the visible conversation into a new conversation. Tool outputs are not replayed.
-- The conversation id and live progress stream via `--output-format stream-json`: `agy` cannot pre-assign a UUID before spawn, so `/agy:runs` shows `pending` briefly until `agy`'s `init` event arrives (typically within a second), and streams tool/phase progress into the run log while the job is active.
-- Read-only runs (review, critique, delegate without `--write`, import) combine four layers: ephemeral `--settings '{"permissions":{"deny":["write_file(*)","edit_file(*)"]}}'` (verified on `agy 1.5+` to hard-block file writes at the harness layer without modifying global settings; automatically falls back on older `agy` builds that predate `--settings`), `--mode plan --sandbox`, a READ-ONLY prompt preamble, and post-run change detection (`git status --porcelain --untracked-files=all`). Gitignored files are not compared; if the working tree differs anyway, the bridge prints `Warning: this read-only run modified files:`, lists the paths, and adds `Something else may have written them during the run; check git diff before trusting the result.` — it never reverts changes. Write runs (`--write`) use `--dangerously-skip-permissions`.
-- Task text beginning with `/` may be interpreted by `agy` as a slash command rather than plain prompt text (for example in `/agy:delegate`). The bridge does not pass `--disable-slash-commands`; avoid starting delegate task text with `/` if you want it treated literally.
-- `AGY_PRINT_TIMEOUT` controls the `--print-timeout` passed to every run (default `30m`; the CLI default of 5 minutes is too short for large reviews).
-- Every run uses `--output-format stream-json` (falling back seamlessly if a single-line `json` envelope is returned) so `conversation_id` and tool progress are captured live; plain-text results are rendered from the final `result` envelope's `response`.
-- Every run also passes `--add-dir <workspace>`. Headless `agy` has no active workspace from the process `cwd` alone, so without this flag it cannot see the repo being reviewed, critiqued, or delegated into.
-- A failed run exits `1` with an `ERROR` envelope on stdout; the bridge reports the envelope's `error` string as the run's error message.
-- Resuming an unknown conversation id is reported as a failure. `agy` itself does not error on an unknown `--conversation <id>` — it silently starts a new conversation — so the bridge compares the returned conversation id against the requested one and reports a mismatch instead of adopting the new id.
-
-Note: `--sandbox` is accepted but is a no-op on Windows. On `agy 1.5+`, read-only runs enforce ephemeral `--settings` deny rules (`write_file(*)`, `edit_file(*)`) at the harness layer without modifying global settings; older `agy` builds automatically fall back to `--mode plan --sandbox` + READ-ONLY preamble + post-run change detection.
+- **Windows `--sandbox`:** `--sandbox` is accepted by `agy` on Windows as a no-op. On `agy 1.5+`, read-only runs enforce ephemeral `--settings` deny rules (`write_file(*)`, `edit_file(*)`) at the harness layer without modifying global settings; older `agy` builds automatically fall back to `--mode plan --sandbox`, the READ-ONLY preamble, and post-run change detection.
+- **Leading `/` in task prompts:** Task text beginning with `/` (for example in `/agy:delegate` or `agy-bridge run`) may be interpreted by `agy` as a slash command rather than literal text. Avoid starting task text with `/` if you want it treated literally.
 
 ## Terms, Safety & Disclosures
 
-- **Unofficial project & trademarks:** This repository is an independent, community-maintained open-source project. It is **not** affiliated with, endorsed by, or sponsored by Google (Antigravity / Gemini), Anthropic (Claude Code), OpenAI (Codex), or xAI. All product names and trademarks belong to their respective owners.
+- **Unofficial project & trademarks:** This repository is an independent, community-maintained open-source project. It is **not** affiliated with, endorsed by, or sponsored by Google (Antigravity / Gemini), Anthropic (Claude Code), or OpenAI (Codex). All product names and trademarks belong to their respective owners.
 - **Google Antigravity Terms compliance:** Your use of `agy` through this bridge is governed by the [Google Antigravity Terms of Service](https://antigravity.google/terms/) and your own account quotas and rate limits.
   - This bridge only invokes the **unmodified official `agy` CLI** locally via documented flags (`-p`, `--output-format`, `--add-dir`, `--mode`, `--settings`, `--conversation`, `models`, `usage`, `agents`, `conversations list`).
   - It **never** reads OS keyrings, extracts or forwards OAuth tokens, modifies the `agy` runtime, or exposes a model-proxy API.
@@ -450,4 +439,4 @@ Version: `0.1.0`.
 
 ## License
 
-Apache-2.0. See `LICENSE` and `NOTICE`. Derived from xAI's grok-build-plugin-cc (Apache-2.0).
+Apache-2.0. See `LICENSE` and `NOTICE`.
