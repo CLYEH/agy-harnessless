@@ -40,7 +40,7 @@ Always run from the target repository's working directory (or pass `--cwd <repo-
 1. Run `node "<BRIDGE>" check --json` (or omit `--json` for the rendered report).
 2. Present the readiness status (`ready`, `node`, `agy`, `auth`, `sessionRuntime`) clearly.
 3. Preserve every item in `nextSteps` verbatim:
-   - Missing `agy`: direct the user to the official one-liners (macOS/Linux: `curl -fsSL https://antigravity.google/cli/install.sh | bash`; Windows PowerShell: `irm https://antigravity.google/cli/install.ps1 | iex`) or setting `AGY_BINARY`.
+   - Missing `agy`: direct the user to the official Antigravity CLI installation instructions at `https://github.com/google-antigravity/antigravity-cli` (or setting `AGY_BINARY`) and preserve any `nextSteps` returned by `check --json`.
    - Unauthenticated `agy`: direct the user to run `agy` interactively once to log in (SSH sessions print an authorization URL) and verify with `agy models`.
    - Missing `node` on `PATH` or `.cmd`/`.bat` shim warning: report the exact `nextSteps` guidance.
 4. Do not invent alternative install or auth flows.

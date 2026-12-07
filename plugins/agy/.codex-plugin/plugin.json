@@ -32,6 +32,8 @@
       "Write"
     ],
     "websiteURL": "https://github.com/CLYEH/agy-harnessless",
+    "privacyPolicyURL": "https://github.com/CLYEH/agy-harnessless/blob/main/SECURITY.md",
+    "termsOfServiceURL": "https://github.com/CLYEH/agy-harnessless#terms-safety--disclosures",
     "defaultPrompt": [
       "Check whether the local Antigravity CLI (agy) is installed and ready",
       "Run an Antigravity code review on my current changes",
