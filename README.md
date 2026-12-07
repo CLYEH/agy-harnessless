@@ -5,7 +5,7 @@
 [![Dependencies](https://img.shields.io/badge/dependencies-0-blue)](package.json)
 [![License](https://img.shields.io/badge/license-Apache--2.0-lightgrey)](LICENSE)
 
-![agy-harnessless social preview](assets/social-preview.jpg)
+![agy-harnessless demo](assets/demo.gif)
 
 > **Unofficial community project:** Independent open-source bridge — not affiliated with, endorsed by, or sponsored by Google, Anthropic, or OpenAI. See [Terms, Safety & Disclosures](#terms-safety--disclosures).
 
