@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
 
 import { findBinaryOnPath, resolveAgyBinary } from "./agy.mjs";
 
@@ -69,6 +70,28 @@ export function copyToClipboard(text, options = {}) {
   }
   try {
     if (platform === "win32") {
+      // Use Set-Clipboard with UTF-8 stdin so CJK/Unicode text is placed on the
+      // Windows clipboard as CF_UNICODETEXT instead of garbled OEM codepage text
+      // (which clip.exe produces on non-UTF-8 locales).
+      const psRes = spawnSync(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())"
+        ],
+        {
+          input: payload,
+          encoding: "utf8",
+          env,
+          windowsHide: true,
+          timeout: 5000
+        }
+      );
+      if (psRes.status === 0) {
+        return true;
+      }
       const res = spawnSync("clip.exe", [], {
         input: payload,
         encoding: "utf8",
@@ -229,6 +252,156 @@ function spawnDetached(command, args, cwd, env) {
   return child.pid ?? null;
 }
 
+const HOST_AGENT_NAME_PATTERN =
+  /^(claude|codex|grok|cursor|windsurf|opencode|cline|gemini|agy)(\.exe)?$/i;
+const HOST_AGENT_CMD_PATTERN =
+  /\b(claude|codex|grok|cursor|windsurf|opencode|cline|gemini-cli)\b/i;
+const HOST_DAEMON_PATTERN = /--bg-pty-host|app-server-daemon|mcp-server/i;
+const TRANSIENT_SUBSHELL_NAME_PATTERN =
+  /^(cmd|bash|sh|zsh|dash|fish|powershell|pwsh)(\.exe)?$/i;
+const TRANSIENT_SUBSHELL_CMD_PATTERN =
+  /(?:^|\s)(\/c|\/k|-c|-command|-encodedcommand|-enc|--command)\b/i;
+const TERMINAL_OR_SYSTEM_ROOT_PATTERN =
+  /^(windowsterminal|wt|conhost|openconsole|explorer|services|wininit|svchost|terminal|iterm2|tmux|sshd|systemd|init|launchd|login|herdr)(\.exe)?$/i;
+
+function readProcessAncestors(startPid, { platform = process.platform, env = process.env, maxHops = 14 } = {}) {
+  const numericStart = Number(startPid);
+  if (!Number.isInteger(numericStart) || numericStart <= 0) {
+    return [];
+  }
+
+  try {
+    if (platform === "win32") {
+      // Walk up Win32_Process inside a single PowerShell invocation to avoid
+      // spawning one subprocess per hop while still only returning the ancestor chain.
+      const psScript = [
+        `$cur = ${numericStart};`,
+        "$map = @{};",
+        "Get-CimInstance Win32_Process | ForEach-Object { $map[[int]$_.ProcessId] = $_ };",
+        "$out = @();",
+        `for ($i = 0; $i -lt ${maxHops}; $i++) {`,
+        "  if (-not $map.ContainsKey($cur)) { break }",
+        "  $p = $map[$cur];",
+        "  $out += [PSCustomObject]@{ pid = [int]$p.ProcessId; ppid = [int]$p.ParentProcessId; name = [string]$p.Name; cmd = [string]$p.CommandLine };",
+        "  $next = [int]$p.ParentProcessId;",
+        "  if ($next -le 0 -or $next -eq $cur) { break }",
+        "  $cur = $next;",
+        "}",
+        "ConvertTo-Json -InputObject @($out) -Compress"
+      ].join(" ");
+      const res = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", psScript], {
+        encoding: "utf8",
+        env,
+        windowsHide: true,
+        timeout: 4000
+      });
+      if (res.status !== 0 || !res.stdout) {
+        return [];
+      }
+      const parsed = JSON.parse(res.stdout.trim());
+      return Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
+    }
+
+    const res = spawnSync("ps", ["-eo", "pid=,ppid=,comm=,args="], {
+      encoding: "utf8",
+      env,
+      timeout: 3000
+    });
+    if (res.status !== 0 || !res.stdout) {
+      return [];
+    }
+    const table = new Map();
+    for (const rawLine of res.stdout.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) {
+        continue;
+      }
+      const match = line.match(/^(\d+)\s+(\d+)\s+(\S+)\s*(.*)$/);
+      if (!match) {
+        continue;
+      }
+      const pid = Number(match[1]);
+      table.set(pid, {
+        pid,
+        ppid: Number(match[2]),
+        name: path.basename(match[3]),
+        cmd: match[4] || match[3]
+      });
+    }
+    const chain = [];
+    let cur = numericStart;
+    for (let hop = 0; hop < maxHops; hop += 1) {
+      const entry = table.get(cur);
+      if (!entry) {
+        break;
+      }
+      chain.push(entry);
+      if (!entry.ppid || entry.ppid === cur) {
+        break;
+      }
+      cur = entry.ppid;
+    }
+    return chain;
+  } catch {
+    return [];
+  }
+}
+
+export function resolveHostWaitTarget({
+  waitPid,
+  startPid = process.ppid,
+  platform = process.platform,
+  env = process.env,
+  ancestors
+} = {}) {
+  const explicit = Number(waitPid);
+  if (Number.isInteger(explicit) && explicit > 0) {
+    return { pid: explicit, name: null, source: "explicit" };
+  }
+
+  const chain = Array.isArray(ancestors)
+    ? ancestors
+    : readProcessAncestors(startPid, { platform, env });
+
+  // 1. Prefer the nearest interactive coding-agent ancestor (e.g. claude.exe,
+  // codex.exe, grok.exe), skipping ephemeral bash/cmd tool subshells and
+  // long-lived background daemons like --bg-pty-host or app-server-daemon.
+  for (const entry of chain) {
+    const name = path.basename(String(entry?.name ?? "")).trim();
+    const cmd = String(entry?.cmd ?? "");
+    if (!entry?.pid || HOST_DAEMON_PATTERN.test(cmd) || /agy-bridge\.mjs/i.test(cmd)) {
+      continue;
+    }
+    if (HOST_AGENT_NAME_PATTERN.test(name)) {
+      return { pid: Number(entry.pid), name, source: "ancestor-agent" };
+    }
+    if (/^(node|bun|deno)(\.exe)?$/i.test(name) && HOST_AGENT_CMD_PATTERN.test(cmd)) {
+      return { pid: Number(entry.pid), name, source: "ancestor-agent-node" };
+    }
+  }
+
+  // 2. Otherwise skip transient one-shot subshells (`cmd /c`, `bash -c`, `pwsh -Command`)
+  // and wait for the first interactive parent process before terminal/OS roots.
+  for (const entry of chain) {
+    const name = path.basename(String(entry?.name ?? "")).trim();
+    const cmd = String(entry?.cmd ?? "");
+    if (!entry?.pid || /agy-bridge\.mjs/i.test(cmd)) {
+      continue;
+    }
+    if (TERMINAL_OR_SYSTEM_ROOT_PATTERN.test(name)) {
+      break;
+    }
+    const isTransientSubshell =
+      TRANSIENT_SUBSHELL_NAME_PATTERN.test(name) && TRANSIENT_SUBSHELL_CMD_PATTERN.test(cmd);
+    if (!isTransientSubshell) {
+      return { pid: Number(entry.pid), name: name || null, source: "ancestor-shell" };
+    }
+  }
+
+  const fallbackPid = Number.isInteger(Number(startPid)) && Number(startPid) > 0 ? Number(startPid) : process.ppid;
+  return { pid: fallbackPid, name: chain[0]?.name ? path.basename(String(chain[0].name)) : null, source: "ppid-fallback" };
+}
+
 function spawnAfterExitWatcher({ waitPid, spec, cwd, env }) {
   const watcherCode = `
 const { spawn } = require("node:child_process");
@@ -266,12 +439,74 @@ tick();
   return child.pid ?? null;
 }
 
+export function resolveMatchingAgyProject(cwd, options = {}) {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const projectsDir =
+    options.projectsDir ??
+    path.join(env?.GEMINI_HOME || path.join(os.homedir(), ".gemini"), "config", "projects");
+
+  if (!fs.existsSync(projectsDir)) {
+    return null;
+  }
+
+  const normalizedCwd = path.resolve(cwd);
+  const compareKey = platform === "win32" ? normalizedCwd.toLowerCase() : normalizedCwd;
+
+  let entries;
+  try {
+    entries = fs.readdirSync(projectsDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith(".json")) {
+      continue;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(fs.readFileSync(path.join(projectsDir, entry.name), "utf8"));
+    } catch {
+      continue;
+    }
+    const id = typeof parsed?.id === "string" && parsed.id.trim() ? parsed.id.trim() : null;
+    const resources = parsed?.projectResources?.resources;
+    if (!id || !Array.isArray(resources)) {
+      continue;
+    }
+    for (const resource of resources) {
+      const uri = resource?.gitFolder?.folderUri ?? resource?.folder?.folderUri ?? resource?.folderUri;
+      if (typeof uri !== "string" || !uri.startsWith("file://")) {
+        continue;
+      }
+      let folderPath;
+      try {
+        folderPath = path.resolve(fileURLToPath(uri));
+      } catch {
+        continue;
+      }
+      const candidateKey = platform === "win32" ? folderPath.toLowerCase() : folderPath;
+      if (candidateKey === compareKey) {
+        return {
+          id,
+          name: typeof parsed.name === "string" && parsed.name.trim() ? parsed.name.trim() : id,
+          folderPath
+        };
+      }
+    }
+  }
+  return null;
+}
+
 export function launchConversation({
   mode,
   cwd,
   conversationId,
   binary,
   waitPid,
+  handoffText,
+  matchedProject,
   env = process.env,
   platform = process.platform,
   isTTY = Boolean(process.stdin.isTTY && process.stdout.isTTY),
@@ -323,7 +558,13 @@ export function launchConversation({
   }
 
   if (normalizedMode === "after-exit") {
-    const targetPid = Number.isInteger(Number(waitPid)) && Number(waitPid) > 0 ? Number(waitPid) : process.ppid;
+    const hostTarget = resolveHostWaitTarget({
+      waitPid,
+      platform,
+      env
+    });
+    const targetPid = hostTarget.pid;
+    const hostLabel = hostTarget.name ? `${hostTarget.name} (PID ${targetPid})` : `PID ${targetPid}`;
     const spec = buildNewWindowLaunchSpec({
       cwd: resolvedCwd,
       conversationId: safeId,
@@ -346,10 +587,12 @@ export function launchConversation({
       status: dryRun ? "dry-run" : "scheduled",
       launcher: spec.launcher,
       waitPid: targetPid,
+      waitProcessName: hostTarget.name,
+      waitSource: hostTarget.source,
       watcherPid,
       command: spec.command,
       args: spec.args,
-      message: `Scheduled \`${resumeCommand}\` to open automatically in a new terminal window (${spec.launcher}) as soon as the current host process (PID ${targetPid}) exits.`
+      message: `Scheduled \`${resumeCommand}\` to open automatically in a new terminal window (${spec.launcher}) as soon as ${hostLabel} exits.`
     };
   }
 
@@ -388,14 +631,22 @@ export function launchConversation({
 
   if (normalizedMode === "app") {
     const appTarget = resolveDesktopAppTarget({ platform, env });
-    const copied = dryRun ? false : copyToClipboard(resumeCommand, { platform, env });
+    // Copy the actual handoff prompt/context when provided so the user can
+    // press Ctrl+V directly inside Antigravity Desktop App's chat box.
+    const clipboardPayload = handoffText && String(handoffText).trim() ? String(handoffText).trim() : resumeCommand;
+    const clipboardKind = handoffText && String(handoffText).trim() ? "handoff-context" : "resume-command";
+    const copied = dryRun ? false : copyToClipboard(clipboardPayload, { platform, env });
+    const projectNote = matchedProject
+      ? ` Attached conversation to Antigravity project "${matchedProject.name}" (${matchedProject.id}).`
+      : "";
     if (!appTarget.exists) {
       return {
         mode: "app",
         launched: false,
         status: "not-found",
         copiedToClipboard: copied,
-        message: `Antigravity Desktop App was not found at ${appTarget.command} (set AGY_APP_BINARY to override).${copied ? ` Copied \`${resumeCommand}\` to your clipboard.` : ""}`
+        clipboardKind,
+        message: `Antigravity Desktop App was not found at ${appTarget.command} (set AGY_APP_BINARY to override).${projectNote}${copied ? ` Copied the ${clipboardKind === "handoff-context" ? "handoff context" : `\`${resumeCommand}\` command`} to your clipboard.` : ""}`
       };
     }
     const launchCmd = platform === "darwin" ? "open" : appTarget.command;
@@ -411,11 +662,15 @@ export function launchConversation({
       command: launchCmd,
       args: launchArgs,
       copiedToClipboard: copied,
+      clipboardKind,
+      matchedProject: matchedProject ?? null,
       message:
-        `Opened Antigravity Desktop App for ${resolvedCwd}. ` +
-        `Note: Antigravity Desktop App does not currently expose a public CLI/URI flag to jump straight to a CLI conversation ID; ` +
+        `Opened Antigravity Desktop App for ${resolvedCwd}.${projectNote} ` +
+        `Note: Antigravity Desktop App has no public CLI/URI flag to auto-open a CLI conversation or pre-fill its input box; ` +
         (copied
-          ? `copied \`${resumeCommand}\` to your clipboard so you can also open the exact thread in \`agy\` CLI.`
+          ? clipboardKind === "handoff-context"
+            ? `the full handoff context has been copied to your clipboard — press Ctrl+V in Antigravity App to continue immediately (or run \`${resumeCommand}\` in a terminal).`
+            : `copied \`${resumeCommand}\` to your clipboard so you can also open the exact thread in \`agy\` CLI.`
           : `run \`${resumeCommand}\` in a terminal to open the exact thread directly.`)
     };
   }

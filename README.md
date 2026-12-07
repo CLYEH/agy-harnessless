@@ -414,7 +414,7 @@ agy-bridge import --from file --source ./handoff.md --open current
   - `new-window` (`new`, `window`, `terminal`): opens a new terminal window immediately running `agy --conversation <id>` in the target repo.
   - `after-exit` (`on-exit`, `handoff`): spawns a lightweight watcher that opens `agy --conversation <id>` in a terminal window the moment the host agent process exits.
   - `current` (`here`, `same-terminal`): launches `agy --conversation <id>` directly in the current terminal when invoked from an interactive TTY; inside a non-TTY agent host, copies `agy --conversation <id>` to the clipboard and prints next steps.
-  - `app` (`desktop`, `gui`): opens the Antigravity Desktop App on the workspace and copies `agy --conversation <id>` to the clipboard (Antigravity Desktop App does not currently expose a public CLI/URI flag to jump directly to a CLI conversation ID).
+  - `app` (`desktop`, `gui`): attaches the imported conversation to any matching Antigravity project in `~/.gemini/config/projects/`, opens the Antigravity Desktop App on the workspace, and copies the full UTF-8 handoff context to the clipboard so you can press `Ctrl+V` immediately (Antigravity Desktop App does not currently expose a public CLI/URI flag to auto-open a CLI conversation or pre-fill its input box).
 
 ### `/agy:runs`
 

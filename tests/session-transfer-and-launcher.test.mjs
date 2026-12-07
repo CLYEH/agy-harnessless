@@ -10,7 +10,9 @@ import { MAX_ARGV_PROMPT_CHARS, runHeadlessAgent } from "../plugins/agy/scripts/
 import {
   buildNewWindowLaunchSpec,
   launchConversation,
-  normalizeOpenMode
+  normalizeOpenMode,
+  resolveHostWaitTarget,
+  resolveMatchingAgyProject
 } from "../plugins/agy/scripts/lib/launcher.mjs";
 import {
   buildCodexTranscriptDigest,
@@ -261,4 +263,68 @@ test("launcher validates modes, guards conversation IDs, and builds safe cross-p
   });
   assert.equal(nonTtyCurrent.launched, false);
   assert.match(nonTtyCurrent.message, /non-TTY/i);
+});
+
+test("resolveHostWaitTarget walks past ephemeral bash/cmd subshells and background daemons to find the real host session PID", () => {
+  // Claude Code interactive session -> cmd.exe tool subshell -> node agy-bridge
+  const claudeTarget = resolveHostWaitTarget({
+    ancestors: [
+      { pid: 46844, ppid: 42044, name: "cmd.exe", cmd: "cmd.exe /c node agy-bridge.mjs import --open after-exit" },
+      { pid: 42044, ppid: 8832, name: "claude.exe", cmd: '"C:\\Users\\demo\\.local\\bin\\claude.exe" -c' },
+      { pid: 8832, ppid: 10452, name: "pwsh.exe", cmd: "pwsh.exe" },
+      { pid: 10452, ppid: 6956, name: "WindowsTerminal.exe", cmd: "WindowsTerminal.exe" }
+    ]
+  });
+  assert.equal(claudeTarget.pid, 42044);
+  assert.equal(claudeTarget.name, "claude.exe");
+  assert.equal(claudeTarget.source, "ancestor-agent");
+
+  // Claude Code session spawned under --bg-pty-host daemon -> must pick the session PID, not the daemon
+  const claudeSessionUnderDaemon = resolveHostWaitTarget({
+    ancestors: [
+      { pid: 50001, ppid: 36180, name: "bash.exe", cmd: "bash -c 'node agy-bridge.mjs import --open after-exit'" },
+      { pid: 36180, ppid: 488, name: "claude.exe", cmd: "claude.exe --session-id cbb95554" },
+      { pid: 488, ppid: 11484, name: "claude.exe", cmd: "claude.exe --bg-pty-host \\\\.\\pipe\\cc-daemon" }
+    ]
+  });
+  assert.equal(claudeSessionUnderDaemon.pid, 36180);
+  assert.equal(claudeSessionUnderDaemon.name, "claude.exe");
+
+  // Plain interactive shell without an agent host -> skips transient `bash -c` and waits on interactive `zsh`
+  const plainShell = resolveHostWaitTarget({
+    ancestors: [
+      { pid: 2002, ppid: 2001, name: "bash", cmd: "bash -c 'agy-bridge import --open after-exit'" },
+      { pid: 2001, ppid: 1000, name: "zsh", cmd: "-zsh" },
+      { pid: 1000, ppid: 1, name: "iTerm2", cmd: "iTerm2" }
+    ]
+  });
+  assert.equal(plainShell.pid, 2001);
+  assert.equal(plainShell.name, "zsh");
+
+  // Explicit --wait-pid always wins
+  const explicit = resolveHostWaitTarget({ waitPid: 77777, ancestors: [] });
+  assert.equal(explicit.pid, 77777);
+  assert.equal(explicit.source, "explicit");
+});
+
+test("resolveMatchingAgyProject matches workspace folderUri from Antigravity project configs", () => {
+  const repo = makeTempDir();
+  const projectsDir = makeTempDir();
+  const folderUri = new URL(`file:///${repo.replace(/\\/g, "/").replace(/^\/+/, "")}`).href;
+  fs.writeFileSync(
+    path.join(projectsDir, "proj-123.json"),
+    JSON.stringify({
+      id: "proj-123",
+      name: "demo-project",
+      projectResources: {
+        resources: [{ gitFolder: { folderUri, allowWrite: true } }]
+      }
+    }),
+    "utf8"
+  );
+
+  const matched = resolveMatchingAgyProject(repo, { projectsDir });
+  assert.equal(matched?.id, "proj-123");
+  assert.equal(matched?.name, "demo-project");
+  assert.equal(resolveMatchingAgyProject(makeTempDir(), { projectsDir }), null);
 });
