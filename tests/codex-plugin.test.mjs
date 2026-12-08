@@ -61,9 +61,19 @@ test("Codex plugin manifest conforms to schema constraints and matches Claude pl
 });
 
 test("Codex skills are isolated from Claude Code skills and resolve the shared bridge cleanly", () => {
-  // Claude Code's skills/ directory stays untouched so Codex workflows do not pollute Claude slash commands.
+  // Claude Code's skills/ directory stays isolated from Codex's codex-skills/ directory.
   const claudeSkills = fs.readdirSync(path.join(PLUGIN_ROOT, "skills")).sort();
-  assert.deepEqual(claudeSkills, ["agy-delegate-runtime", "agy-run-output"]);
+  assert.deepEqual(claudeSkills, [
+    "agy-delegate-runtime",
+    "agy-run-output",
+    "check",
+    "critique",
+    "import",
+    "media",
+    "review",
+    "runs",
+    "show"
+  ]);
 
   const codexSkillsDir = path.join(PLUGIN_ROOT, "codex-skills");
   const codexSkills = fs.readdirSync(codexSkillsDir).sort();

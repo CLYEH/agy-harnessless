@@ -12,6 +12,8 @@ import { ensureAbsolutePath } from "./fs.mjs";
 
 const DEFAULT_DIGEST_MAX_CHARS = 120000;
 const TRUNCATION_MARKER = "[... earlier turns omitted ...]";
+const MAX_TOOL_ARGS_CHARS = 500;
+const MAX_TOOL_OUTPUT_CHARS = 800;
 
 export const SUPPORTED_IMPORT_FROM = Object.freeze([
   "auto",
@@ -171,7 +173,33 @@ function isCodexBoilerplate(text) {
   return CODEX_BOILERPLATE_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
 }
 
+function truncateInline(value, maxChars) {
+  const normalized = String(value ?? "").replace(/\s+/g, " ").trim();
+  if (!normalized) {
+    return "";
+  }
+  if (normalized.length <= maxChars) {
+    return normalized;
+  }
+  return `${normalized.slice(0, Math.max(0, maxChars - 3))}...`;
+}
+
+function serializeToolField(value, maxChars) {
+  if (value == null) {
+    return "";
+  }
+  if (typeof value === "string") {
+    return truncateInline(value, maxChars);
+  }
+  try {
+    return truncateInline(JSON.stringify(value), maxChars);
+  } catch {
+    return "";
+  }
+}
+
 export function buildCodexTranscriptDigest(jsonlText, options = {}) {
+  const includeTools = Boolean(options.includeTools);
   const sections = [];
   for (const line of String(jsonlText ?? "").split(/\r?\n/)) {
     const trimmed = line.trim();
@@ -198,7 +226,19 @@ export function buildCodexTranscriptDigest(jsonlText, options = {}) {
     }
     if (payload.type === "function_call" || payload.type === "custom_tool_call") {
       const toolName = typeof payload.name === "string" && payload.name.trim() ? payload.name.trim() : "unknown";
-      sections.push(`## Assistant\n\n[tool: ${toolName}]`);
+      if (includeTools) {
+        const argsText = serializeToolField(payload.arguments ?? payload.input, MAX_TOOL_ARGS_CHARS);
+        sections.push(`## Assistant\n\n${argsText ? `[tool: ${toolName} input=${argsText}]` : `[tool: ${toolName}]`}`);
+      } else {
+        sections.push(`## Assistant\n\n[tool: ${toolName}]`);
+      }
+      continue;
+    }
+    if (includeTools && (payload.type === "function_call_output" || payload.type === "custom_tool_call_output")) {
+      const outText = serializeToolField(payload.output, MAX_TOOL_OUTPUT_CHARS);
+      if (outText) {
+        sections.push(`## Tool Output\n\n[tool_result: ${outText}]`);
+      }
     }
   }
   return truncateDigest(sections.join("\n\n"), options.maxChars);
@@ -234,6 +274,7 @@ function extractGrokUserText(content) {
 }
 
 export function buildGrokTranscriptDigest(jsonlText, options = {}) {
+  const includeTools = Boolean(options.includeTools);
   const sections = [];
   for (const line of String(jsonlText ?? "").split(/\r?\n/)) {
     const trimmed = line.trim();
@@ -267,11 +308,27 @@ export function buildGrokTranscriptDigest(jsonlText, options = {}) {
       if (Array.isArray(entry.tool_calls)) {
         for (const call of entry.tool_calls) {
           const toolName = typeof call?.name === "string" && call.name.trim() ? call.name.trim() : "unknown";
-          parts.push(`[tool: ${toolName}]`);
+          if (includeTools) {
+            const argsText = serializeToolField(call?.arguments ?? call?.input, MAX_TOOL_ARGS_CHARS);
+            parts.push(argsText ? `[tool: ${toolName} input=${argsText}]` : `[tool: ${toolName}]`);
+          } else {
+            parts.push(`[tool: ${toolName}]`);
+          }
         }
       }
       if (parts.length > 0) {
         sections.push(`## Assistant\n\n${parts.join("\n\n")}`);
+      }
+      continue;
+    }
+    if (includeTools && entry?.type === "tool_result") {
+      const outText = serializeToolField(entry.content ?? entry.output ?? entry.result, MAX_TOOL_OUTPUT_CHARS);
+      if (outText) {
+        const label =
+          typeof entry.tool_name === "string" && entry.tool_name.trim()
+            ? `tool_result (${entry.tool_name.trim()})`
+            : "tool_result";
+        sections.push(`## Tool Output\n\n[${label}: ${outText}]`);
       }
     }
   }
@@ -463,29 +520,32 @@ function readBoundedTailText(filePath, maxBytes = MAX_TRANSCRIPT_READ_BYTES) {
   }
 }
 
-function parseFileDigest(kind, filePath, maxChars) {
+function parseFileDigest(kind, filePath, options = {}) {
+  const maxChars = options.maxChars;
+  const includeTools = Boolean(options.includeTools);
+  const digestOpts = { maxChars, includeTools };
   const raw = readBoundedTailText(filePath);
   const ext = path.extname(filePath).toLowerCase();
   if (ext !== ".jsonl") {
     return buildPlainContextDigest(raw, { maxChars });
   }
   if (kind === "codex") {
-    return buildCodexTranscriptDigest(raw, { maxChars }) || buildClaudeTranscriptDigest(raw, { maxChars });
+    return buildCodexTranscriptDigest(raw, digestOpts) || buildClaudeTranscriptDigest(raw, digestOpts);
   }
   if (kind === "grok") {
-    return buildGrokTranscriptDigest(raw, { maxChars }) || buildClaudeTranscriptDigest(raw, { maxChars });
+    return buildGrokTranscriptDigest(raw, digestOpts) || buildClaudeTranscriptDigest(raw, digestOpts);
   }
   if (kind === "claude") {
-    return buildClaudeTranscriptDigest(raw, { maxChars });
+    return buildClaudeTranscriptDigest(raw, digestOpts);
   }
   const detected = detectJsonlKind(filePath);
   if (detected === "codex") {
-    return buildCodexTranscriptDigest(raw, { maxChars });
+    return buildCodexTranscriptDigest(raw, digestOpts);
   }
   if (detected === "grok") {
-    return buildGrokTranscriptDigest(raw, { maxChars });
+    return buildGrokTranscriptDigest(raw, digestOpts);
   }
-  return buildClaudeTranscriptDigest(raw, { maxChars }) || buildPlainContextDigest(raw, { maxChars });
+  return buildClaudeTranscriptDigest(raw, digestOpts) || buildPlainContextDigest(raw, { maxChars });
 }
 
 function resolveContainedSource(cwd, sourceInput, fromKind, env) {
@@ -562,6 +622,10 @@ export function resolveTransferSource(cwd, options = {}) {
   const env = options.env ?? process.env;
   const fromKind = normalizeImportFrom(options.from);
   const inlineContext = String(options.context ?? "").trim();
+  const digestOptions = {
+    maxChars: options.maxChars,
+    includeTools: Boolean(options.includeTools)
+  };
 
   if (inlineContext) {
     const digest = buildPlainContextDigest(inlineContext, { maxChars: options.maxChars });
@@ -577,7 +641,7 @@ export function resolveTransferSource(cwd, options = {}) {
 
   if (options.source) {
     const { sourceKind, sourcePath } = resolveContainedSource(cwd, options.source, fromKind, env);
-    const digest = parseFileDigest(sourceKind, sourcePath, options.maxChars);
+    const digest = parseFileDigest(sourceKind, sourcePath, digestOptions);
     if (!digest) {
       throw new Error(`No transferable messages or context were found in ${sourcePath}.`);
     }
@@ -601,7 +665,7 @@ export function resolveTransferSource(cwd, options = {}) {
     if (!found) {
       throw new Error("Could not identify the current Claude transcript. Retry with --source <path-to-claude-jsonl>.");
     }
-    const digest = parseFileDigest("claude", found.path, options.maxChars);
+    const digest = parseFileDigest("claude", found.path, digestOptions);
     if (!digest) {
       throw new Error(`No Claude user or assistant messages were found in ${found.path}.`);
     }
@@ -619,7 +683,7 @@ export function resolveTransferSource(cwd, options = {}) {
     if (!found) {
       throw new Error(`No Codex session JSONL found under ${resolveCodexSessionsDir(env)}. Pass --source <path> or --context "<summary>".`);
     }
-    const digest = parseFileDigest("codex", found.path, options.maxChars);
+    const digest = parseFileDigest("codex", found.path, digestOptions);
     if (!digest) {
       throw new Error(`No Codex user or assistant messages were found in ${found.path}.`);
     }
@@ -637,7 +701,7 @@ export function resolveTransferSource(cwd, options = {}) {
     if (!found) {
       throw new Error(`No Grok session chat_history.jsonl found under ${resolveGrokSessionsDir(env)}. Pass --source <path> or --context "<summary>".`);
     }
-    const digest = parseFileDigest("grok", found.path, options.maxChars);
+    const digest = parseFileDigest("grok", found.path, digestOptions);
     if (!digest) {
       throw new Error(`No Grok user or assistant messages were found in ${found.path}.`);
     }
@@ -654,7 +718,7 @@ export function resolveTransferSource(cwd, options = {}) {
   // 1. Honor Claude Code's active hook env var immediately when present.
   if (env?.[TRANSCRIPT_PATH_ENV]) {
     const resolved = resolveClaudeSessionPath(cwd, { env });
-    const digest = parseFileDigest("claude", resolved, options.maxChars);
+    const digest = parseFileDigest("claude", resolved, digestOptions);
     if (!digest) {
       throw new Error(`No Claude user or assistant messages were found in ${resolved}.`);
     }
@@ -689,7 +753,7 @@ export function resolveTransferSource(cwd, options = {}) {
   });
 
   for (const candidate of candidates) {
-    const digest = parseFileDigest(candidate.kind, candidate.path, options.maxChars);
+    const digest = parseFileDigest(candidate.kind, candidate.path, digestOptions);
     if (digest) {
       return {
         sourceKind: candidate.kind,

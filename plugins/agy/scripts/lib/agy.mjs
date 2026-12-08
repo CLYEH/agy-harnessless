@@ -1125,7 +1125,8 @@ export async function runTransfer(cwd, options = {}) {
       throw new Error("A session transcript path or context text is required to transfer the session.");
     }
     digest = buildTranscriptDigest(fs.readFileSync(sourcePath, "utf8"), {
-      maxChars: options.maxChars
+      maxChars: options.maxChars,
+      includeTools: Boolean(options.includeTools)
     });
     if (!digest) {
       throw new Error(`No ${sourceLabel} user or assistant messages were found in ${sourcePath}.`);

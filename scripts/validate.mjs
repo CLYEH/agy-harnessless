@@ -204,6 +204,33 @@ if (codexPlugin) {
   }
 }
 
+// Validate Claude Code skills frontmatter
+const claudeSkillsDir = path.join(pluginRoot, "skills");
+if (fs.existsSync(claudeSkillsDir)) {
+  const claudeSkillDirs = fs
+    .readdirSync(claudeSkillsDir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort();
+  for (const skillName of claudeSkillDirs) {
+    const skillFile = path.join(claudeSkillsDir, skillName, "SKILL.md");
+    if (!fs.existsSync(skillFile)) {
+      fail(`Claude skill "${skillName}" is missing SKILL.md`);
+      continue;
+    }
+    const content = fs.readFileSync(skillFile, "utf8");
+    if (!/^---\r?\n[\s\S]*?\r?\n---/.test(content)) {
+      fail(`Claude skill "${skillName}" SKILL.md is missing YAML frontmatter`);
+    }
+    if (!new RegExp(`^name:\\s*${skillName}\\s*$`, "m").test(content)) {
+      fail(`Claude skill "${skillName}" SKILL.md frontmatter name must match directory "${skillName}"`);
+    }
+    if (!/^description:\s*\S+/m.test(content)) {
+      fail(`Claude skill "${skillName}" SKILL.md frontmatter is missing description`);
+    }
+  }
+}
+
 // Validate version sync
 const versionCheck = spawnSync(process.execPath, [path.join(ROOT, "scripts", "bump-version.mjs"), "--check"], {
   cwd: ROOT,

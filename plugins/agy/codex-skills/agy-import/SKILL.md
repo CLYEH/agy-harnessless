@@ -21,21 +21,26 @@ Pick the best source mode for the current harness:
 
 - **Codex (auto-discovers latest workspace session under `~/.codex/sessions`):**
   ```bash
-  node "<BRIDGE>" import --from codex [--open new-window|after-exit|current]
+  node "<BRIDGE>" import --from codex [--include-tools] [--open new-window|after-exit|current]
   ```
 - **Grok Build (auto-discovers latest `chat_history.jsonl` under `~/.grok/sessions`):**
   ```bash
-  node "<BRIDGE>" import --from grok [--open new-window|after-exit|current]
+  node "<BRIDGE>" import --from grok [--include-tools] [--open new-window|after-exit|current]
   ```
 - **Claude Code (auto-reads active hook transcript or latest workspace JSONL):**
   ```bash
-  node "<BRIDGE>" import --from claude [--open new-window|after-exit|current]
+  node "<BRIDGE>" import --from claude [--include-tools] [--open new-window|after-exit|current]
   ```
 - **Cursor / Windsurf / OpenCode / Cline / any other harness (inline context or workspace Markdown file):**
   Summarize the current conversation (goal, decisions, modified files, open questions, next step) and pass it via `--context` (or `--source <file-in-workspace>` or stdin):
   ```bash
   node "<BRIDGE>" import --from cursor --context "<concise handoff summary>" [--open new-window|after-exit|current]
   ```
+
+## Tool history (`--include-tools`)
+
+- Off by default (keeps digests compact with `[tool: <name>]` markers only).
+- Pass `--include-tools` when the user wants compact tool call arguments and bounded tool results included in the transferred context.
 
 ## Auto-open modes (`--open`)
 

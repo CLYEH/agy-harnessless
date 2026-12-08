@@ -1,23 +1,23 @@
 ---
-description: Run an Antigravity code review against local git state
+name: review
+description: Run a read-only Antigravity CLI (agy) code review against local git working-tree changes or a branch diff. Use when the user asks Antigravity (agy) to review uncommitted changes, a branch diff, or PR changes, or invokes /agy:review.
 argument-hint: '[--wait|--background] [--base <ref>] [--scope auto|working-tree|branch] [--model <model>] [--effort <low|medium|high|xhigh|max>] [--add-dir <dir>...]'
-disable-model-invocation: true
 allowed-tools: Read, Glob, Grep, Bash(node:*), Bash(git:*), AskUserQuestion
 ---
 
 Run an Antigravity review through the plugin bridge (read-only: ephemeral `--settings` deny rules for `write_file(*)` / `edit_file(*)` on `agy 1.5+`, `--mode plan --sandbox`, a READ-ONLY prompt preamble, post-run change detection, live `stream-json` progress, and `--add-dir <workspace>` plus any extra `--add-dir <dir>` paths).
 
-Raw slash-command arguments:
+Raw arguments (if invoked via `/agy:review`):
 `$ARGUMENTS`
 
 Core constraint:
-- This command is review-only.
+- This skill is review-only.
 - Do not fix issues, apply patches, or suggest that you are about to make changes.
 - Your only job is to run the review and return Antigravity's output verbatim to the user.
 
 Execution mode rules:
-- If the raw arguments include `--wait`, do not ask. Run the review in the foreground.
-- If the raw arguments include `--background`, do not ask. Run the review in a Claude background task.
+- If the arguments include `--wait`, do not ask. Run the review in the foreground.
+- If the arguments include `--background`, do not ask. Run the review in a Claude background task.
 - Otherwise, estimate the review size before asking:
   - For working-tree review, start with `git status --short --untracked-files=all`.
   - For working-tree review, also inspect both `git diff --shortstat --cached` and `git diff --shortstat`.
@@ -32,7 +32,7 @@ Execution mode rules:
   - `Run in background`
 
 Argument handling:
-- Preserve the user's arguments exactly.
+- Preserve the user's arguments exactly (or construct matching flags when invoked from natural language).
 - Do not strip `--wait` or `--background` yourself.
 - Do not add extra review instructions or rewrite the user's intent.
 - `--model`, `--effort`, and repeatable `--add-dir <dir>` are runtime-selection flags. Preserve them for the bridge call; do not treat them as review focus text.

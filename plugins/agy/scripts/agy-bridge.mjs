@@ -103,7 +103,7 @@ const SUBCOMMAND_USAGE = {
   run:
     "node scripts/agy-bridge.mjs run [--background|--wait] [--write] [--conversation <id>|--resume-last|--resume|--fresh] [--model <model>] [--effort <low|medium|high|xhigh|max>] [--add-dir <dir>...] [--json-schema <json-or-file>] [--agent <name>] [--remote-agent] [--project <id-or-name>] [--prompt-file <path>] [--cwd <dir>] [--json] [prompt]",
   import:
-    "node scripts/agy-bridge.mjs import [--from <auto|claude|...|cursor|file|text>] [--source <path>] [--context <text>] [--open <none|new-window|current|after-exit>] [--wait-pid <pid>] [--model <model>] [--effort <low|medium|high|xhigh|max>] [--project <id-or-name>] [--add-dir <dir>...] [--cwd <dir>] [--json] [context]",
+    "node scripts/agy-bridge.mjs import [--from <auto|claude|...|cursor|file|text>] [--source <path>] [--context <text>] [--include-tools] [--open <none|new-window|current|after-exit>] [--wait-pid <pid>] [--model <model>] [--effort <low|medium|high|xhigh|max>] [--project <id-or-name>] [--add-dir <dir>...] [--cwd <dir>] [--json] [context]",
   runs:
     "node scripts/agy-bridge.mjs runs [run-id] [--wait] [--timeout-ms <ms>] [--all] [--cwd <dir>] [--json]",
   show: "node scripts/agy-bridge.mjs show [run-id] [--cwd <dir>] [--json]",
@@ -975,7 +975,8 @@ async function executeTransfer(cwd, options = {}) {
   const transferSource = resolveTransferSource(cwd, {
     from: options.from,
     source: options.source,
-    context: options.context
+    context: options.context,
+    includeTools: Boolean(options.includeTools)
   });
   // agy cannot natively import external transcripts, so a digest of the visible
   // conversation/context is replayed as the opening prompt of a new read-only
@@ -1026,6 +1027,7 @@ async function executeTransfer(cwd, options = {}) {
     sourceLabel: transferSource.sourceLabel,
     sourcePath: transferSource.sourcePath,
     sessionId: transferSource.sessionId,
+    includeTools: Boolean(options.includeTools),
     launch,
     summary: result.summary,
     stdout: result.stdout
@@ -1292,7 +1294,7 @@ async function handleTransfer(argv) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["cwd", "from", "source", "context", "open", "wait-pid", "model", "effort", "project", "add-dir"],
     multiValueOptions: ["add-dir"],
-    booleanOptions: ["json"],
+    booleanOptions: ["json", "include-tools"],
     aliasMap: {
       m: "model"
     }
@@ -1316,6 +1318,7 @@ async function handleTransfer(argv) {
     from: options.from,
     source: options.source,
     context: inlineContext || null,
+    includeTools: Boolean(options["include-tools"]),
     open: options.open,
     waitPid: options["wait-pid"],
     model,

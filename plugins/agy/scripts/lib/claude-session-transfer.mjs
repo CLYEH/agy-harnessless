@@ -7,6 +7,8 @@ import { ensureAbsolutePath } from "./fs.mjs";
 export const TRANSCRIPT_PATH_ENV = "AGY_CC_TRANSCRIPT_PATH";
 const DEFAULT_TRANSCRIPT_DIGEST_MAX_CHARS = 120000;
 const TRUNCATION_MARKER = "[... earlier turns omitted ...]";
+const MAX_TOOL_INPUT_CHARS = 500;
+const MAX_TOOL_RESULT_CHARS = 800;
 
 // Claude Code stores transcripts under its config directory, which is
 // `~/.claude` by default but is relocated by CLAUDE_CONFIG_DIR. Resolve it on
@@ -56,10 +58,58 @@ export function resolveClaudeSessionPath(cwd, options = {}) {
   return source;
 }
 
-// Tool calls and their results are not replayable in another CLI, so the
-// digest keeps only what a human would have seen in the conversation plus a
-// one-line marker for each tool the assistant used.
-function collectMessageText(content) {
+function truncateInline(value, maxChars) {
+  const normalized = String(value ?? "").replace(/\s+/g, " ").trim();
+  if (!normalized) {
+    return "";
+  }
+  if (normalized.length <= maxChars) {
+    return normalized;
+  }
+  return `${normalized.slice(0, Math.max(0, maxChars - 3))}...`;
+}
+
+function formatToolInput(input) {
+  if (input == null) {
+    return "";
+  }
+  if (typeof input === "string") {
+    return truncateInline(input, MAX_TOOL_INPUT_CHARS);
+  }
+  if (typeof input === "object" && !Array.isArray(input) && Object.keys(input).length === 0) {
+    return "";
+  }
+  try {
+    return truncateInline(JSON.stringify(input), MAX_TOOL_INPUT_CHARS);
+  } catch {
+    return "";
+  }
+}
+
+function extractToolResultText(content) {
+  if (typeof content === "string") {
+    return truncateInline(content, MAX_TOOL_RESULT_CHARS);
+  }
+  if (!Array.isArray(content)) {
+    return "";
+  }
+  const parts = [];
+  for (const item of content) {
+    if (typeof item === "string" && item.trim()) {
+      parts.push(item.trim());
+    } else if (item && typeof item === "object" && typeof item.text === "string" && item.text.trim()) {
+      parts.push(item.text.trim());
+    }
+  }
+  return truncateInline(parts.join(" "), MAX_TOOL_RESULT_CHARS);
+}
+
+// Tool calls and their results are not replayable in another CLI. By default the
+// digest keeps only what a human saw plus a one-line marker per tool call; when
+// `includeTools` is true, compact tool arguments and bounded tool outputs are
+// included as well.
+function collectMessageText(content, options = {}) {
+  const includeTools = Boolean(options.includeTools);
   if (typeof content === "string") {
     return content.trim();
   }
@@ -77,7 +127,19 @@ function collectMessageText(content) {
       continue;
     }
     if (block.type === "tool_use") {
-      parts.push(`[tool: ${typeof block.name === "string" && block.name.trim() ? block.name.trim() : "unknown"}]`);
+      const toolName = typeof block.name === "string" && block.name.trim() ? block.name.trim() : "unknown";
+      if (includeTools) {
+        const inputText = formatToolInput(block.input);
+        parts.push(inputText ? `[tool: ${toolName} input=${inputText}]` : `[tool: ${toolName}]`);
+      } else {
+        parts.push(`[tool: ${toolName}]`);
+      }
+      continue;
+    }
+    if (includeTools && block.type === "tool_result") {
+      const resultText = extractToolResultText(block.content);
+      const label = block.is_error ? "tool_result (error)" : "tool_result";
+      parts.push(resultText ? `[${label}: ${resultText}]` : `[${label}]`);
     }
   }
   return parts.join("\n\n").trim();
@@ -93,6 +155,7 @@ export function buildTranscriptDigest(jsonlText, options = {}) {
     Number.isFinite(requestedMax) && requestedMax > 0
       ? Math.floor(requestedMax)
       : DEFAULT_TRANSCRIPT_DIGEST_MAX_CHARS;
+  const includeTools = Boolean(options.includeTools);
 
   const sections = [];
   for (const line of String(jsonlText ?? "").split(/\r?\n/)) {
@@ -113,7 +176,7 @@ export function buildTranscriptDigest(jsonlText, options = {}) {
       continue;
     }
 
-    const body = collectMessageText(entry?.message?.content ?? entry?.content);
+    const body = collectMessageText(entry?.message?.content ?? entry?.content, { includeTools });
     if (!body) {
       continue;
     }
