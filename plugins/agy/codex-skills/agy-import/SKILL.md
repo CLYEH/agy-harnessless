@@ -47,7 +47,8 @@ Pick the best source mode for the current harness:
 - `none` (default): prints the Antigravity conversation ID and `agy --conversation <id>` without spawning any window.
 - `new-window` (aliases: `window`, `new`, `terminal`): opens a new interactive terminal window immediately running `agy --conversation <id>` in the target repo.
 - `after-exit` (aliases: `on-exit`, `wait-exit`, `handoff`): schedules a detached watcher that opens `agy --conversation <id>` in a terminal window the moment the host agent process exits. In Codex it waits for the Codex session's thread lock, so agy opens about a minute after the user quits Codex.
-- `current` (aliases: `here`, `same-terminal`): launches `agy --conversation <id>` directly in the current terminal when run from an interactive TTY; when invoked from a non-TTY agent host, copies `agy --conversation <id>` to the clipboard and instructs the user.
+- `current` (aliases: `here`, `same-terminal`): launches `agy --conversation <id>` directly in the current terminal when run from an interactive TTY; inside an agent session on Windows (Claude Code, or the Codex CLI), closes that session and types `agy --conversation <id>` into the PowerShell that launched it, so the same terminal continues in agy — only when the session is identified for certain (for Codex: the conversation came from the CLI and exactly one Codex CLI session is open); otherwise copies `agy --conversation <id>` to the clipboard and says why.
+  - When the output says the session closes and the terminal switches to agy, make that the **last action of your turn**: reply with one short line and end the turn. The session is closed a few seconds later.
 
 ## Output rules
 

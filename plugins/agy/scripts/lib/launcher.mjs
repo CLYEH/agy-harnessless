@@ -3,8 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
 
 import { findBinaryOnPath, resolveAgyBinary } from "./agy.mjs";
+import { readProcessTable, resolveReplaceTarget, startReplaceHelper as startReplaceHelperViaWmi } from "./replace-host.mjs";
+
+const REPLACE_HELPER = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "replace-host.ps1");
 
 const SAFE_CONVERSATION_ID = /^[A-Za-z0-9._-]+$/;
 
@@ -463,7 +467,9 @@ export function launchConversation({
   platform = process.platform,
   isTTY = Boolean(process.stdin.isTTY && process.stdout.isTTY),
   dryRun = false,
-  ancestors // tests only: a fixed process-ancestor chain instead of reading the real one
+  ancestors, // tests only: a fixed process-ancestor chain instead of reading the real one
+  processes, // tests only: a fixed process table instead of reading the real one
+  startReplaceHelper = (plan) => startReplaceHelperViaWmi(plan, { env, helperPath: REPLACE_HELPER })
 }) {
   const normalizedMode = normalizeOpenMode(mode);
   if (normalizedMode === "none" || !conversationId) {
@@ -610,15 +616,44 @@ export function launchConversation({
       };
     }
 
+    // Called from inside an agent: close that agent's session and switch its terminal to agy, but
+    // only when the session and its PowerShell are known for certain (see replace-host.mjs).
+    const target = resolveReplaceTarget({
+      env,
+      platform,
+      ancestors: ancestors ?? (platform === "win32" ? readProcessAncestors(process.ppid, { platform, env }) : []),
+      processes: processes ?? (platform === "win32" ? readProcessTable({ env }) : [])
+    });
+    if (target.ok) {
+      const helperPid = dryRun ? null : startReplaceHelper({ ...target, conversationId: safeId });
+      if (dryRun || helperPid) {
+        const host = target.kind === "codex" ? "This Codex session" : "This Claude Code session";
+        return {
+          mode: "current",
+          launched: true,
+          status: dryRun ? "dry-run" : "switching-terminal",
+          launcher: "replace-host",
+          agentPid: target.agentPid,
+          shellPid: target.shellPid,
+          helperPid,
+          command: "agy",
+          args: ["--conversation", safeId],
+          message: `${host} closes in 3 seconds and this terminal switches to \`${resumeCommand}\`. End the turn now — do not start more work.`
+        };
+      }
+    }
+    const why = target.ok ? "the switch helper could not be started" : target.reason;
     const copied = dryRun ? false : copyToClipboard(resumeCommand, { platform, env });
     return {
       mode: "current",
       launched: false,
       status: copied ? "clipboard-fallback" : "no-tty",
       copiedToClipboard: copied,
-      message: copied
-        ? `Current terminal is owned by the calling agent (non-TTY). Copied \`${resumeCommand}\` to your clipboard — exit the host agent and paste, or use \`--open after-exit\` / \`--open new-window\`.`
-        : `Current terminal is owned by the calling agent (non-TTY). Exit the host agent and run \`${resumeCommand}\`, or use \`--open after-exit\` / \`--open new-window\`.`
+      message:
+        (copied
+          ? `Current terminal is owned by the calling agent (non-TTY). Copied \`${resumeCommand}\` to your clipboard — exit the host agent and paste, or use \`--open after-exit\` / \`--open new-window\`.`
+          : `Current terminal is owned by the calling agent (non-TTY). Exit the host agent and run \`${resumeCommand}\`, or use \`--open after-exit\` / \`--open new-window\`.`) +
+        ` (Not switched automatically: ${why}.)`
     };
   }
 

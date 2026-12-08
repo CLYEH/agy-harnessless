@@ -18,7 +18,8 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-bridge.mjs" import "$ARGUMENTS"
 When invoked from natural language (no slash arguments):
 - Map the user's intent to flags cleanly:
   - Pass `--include-tools` only when the user explicitly asks to include tool calls / tool outputs in the transferred history (off by default).
-  - Pass `--open new-window` if the user wants a new terminal window opened immediately, `--open after-exit` if they want `agy` to open automatically after closing the current session, or omit `--open` (`none`) otherwise.
+  - Pass `--open new-window` if the user wants a new terminal window opened immediately, `--open after-exit` if they want `agy` to open automatically after closing the current session, `--open current` if they want this session closed and this same terminal switched to `agy`, or omit `--open` (`none`) otherwise.
+  - After `--open current` reports that this session closes and the terminal switches to agy, make that the last action of your turn: reply with one short line and end the turn.
   - Pass `--model`, `--effort`, or `--project` only when explicitly requested.
 
 Output rules:
