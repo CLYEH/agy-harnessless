@@ -11,7 +11,7 @@
 #>
 param(
     [Parameter(Mandatory)][int]$AgentPid,
-    [Parameter(Mandatory)][string]$AgentCreated,   # FILETIME ticks (UTC) of the agent process, or "" if unknown
+    [AllowEmptyString()][string]$AgentCreated = '',   # FILETIME ticks (UTC) of the agent process, or "" if unknown
     [Parameter(Mandatory)][int]$ShellPid,
     [Parameter(Mandatory)][string]$ConversationId,
     [int]$DelaySeconds = 3
@@ -36,7 +36,8 @@ try {
     # The PID must still be the process that was planned: never kill a process that reused the PID.
     $agent = Get-Proc $AgentPid
     if (-not $agent) { throw "agent pid $AgentPid is gone; nothing to switch" }
-    if ($AgentCreated -and "$($agent.CreationDate.ToFileTimeUtc())" -ne $AgentCreated) { throw "pid $AgentPid now belongs to another process; nothing killed" }
+    $actualCreated = if ($agent.CreationDate) { "$($agent.CreationDate.ToFileTimeUtc())" } else { '' }
+    if ($AgentCreated -and $actualCreated -ne $AgentCreated) { throw "pid $AgentPid now belongs to another process; nothing killed" }
     if ($agent.ParentProcessId -ne $ShellPid) { throw "pid $AgentPid is no longer a child of shell $ShellPid; nothing killed" }
     $shell = Get-Proc $ShellPid
     if (-not $shell -or ('pwsh.exe', 'powershell.exe' -notcontains $shell.Name)) { throw "shell pid $ShellPid is not PowerShell; nothing killed" }
@@ -172,7 +173,14 @@ public static class AgySwitchConsole
 
     # Restore the input mode BEFORE the kill: the shell records it as the mode for the next program.
     [AgySwitchConsole]::RestoreInputMode([uint32]$ShellPid)
-    Write-Log ("taskkill: " + ((cmd.exe /c "taskkill /PID $AgentPid /T /F 2>&1") -join ' | '))
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $tkOut = (& taskkill.exe /PID $AgentPid /T /F 2>&1) -join ' | '
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    Write-Log ("taskkill: " + $tkOut)
     $deadline = (Get-Date).AddSeconds(15)
     while (Get-Proc $AgentPid) {
         if ((Get-Date) -gt $deadline) { throw "agent pid $AgentPid did not exit" }

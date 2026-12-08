@@ -1,11 +1,15 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
 
 import { makeTempDir } from "./helpers.mjs";
 import { launchConversation } from "../plugins/agy/scripts/lib/launcher.mjs";
-import { resolveReplaceTarget } from "../plugins/agy/scripts/lib/replace-host.mjs";
+import { codexThreadOriginator, resolveReplaceTarget, startReplaceHelper } from "../plugins/agy/scripts/lib/replace-host.mjs";
+
+const REPLACE_PS1 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "plugins", "agy", "scripts", "replace-host.ps1");
 
 // `--open current` from inside an agent (non-TTY) closes that agent's session and types
 // `agy --conversation <id>` into the PowerShell that launched it, so the same terminal continues
@@ -175,4 +179,51 @@ test("--open current keeps the clipboard fallback, with the reason, when the tar
   assert.equal(started, 0, "must not close anything when the owner is ambiguous");
   assert.equal(result.launched, false);
   assert.match(result.message, /2 Codex CLI sessions/);
+});
+
+test("startReplaceHelper rejects invalid PIDs, unsafe conversation IDs, and missing helper paths before spawning", () => {
+  assert.equal(startReplaceHelper({ agentPid: -1, shellPid: 900, conversationId: ID }, { helperPath: REPLACE_PS1 }), null);
+  assert.equal(startReplaceHelper({ agentPid: 901, shellPid: 0, conversationId: ID }, { helperPath: REPLACE_PS1 }), null);
+  assert.equal(
+    startReplaceHelper({ agentPid: 901, shellPid: 900, conversationId: "abc; whoami" }, { helperPath: REPLACE_PS1 }),
+    null
+  );
+  assert.equal(startReplaceHelper({ agentPid: 901, shellPid: 900, conversationId: ID }, { helperPath: "" }), null);
+});
+
+test("codexThreadOriginator reads the first line cleanly without loading multi-megabyte rollouts", () => {
+  const home = codexHome({ originator: "codex-tui" });
+  const rollout = path.join(home, "sessions", "2026", "12", "08", `rollout-2026-12-08T15-40-00-${THREAD}.jsonl`);
+  // Append >200 KB of trailing payload well past the 64 KB header window.
+  fs.appendFileSync(rollout, `${JSON.stringify({ type: "response_item", payload: "x".repeat(250000) })}\n`);
+  assert.equal(codexThreadOriginator(home, THREAD), "codex-tui");
+});
+
+test("replace-host.ps1 accepts an empty -AgentCreated parameter without failing PowerShell parameter binding", {
+  skip: process.platform !== "win32"
+}, () => {
+  // Pass an intentionally invalid conversation id with -AgentCreated "" so the script binds
+  // parameters and then exits immediately inside the try block before sleeping or touching PIDs.
+  const res = spawnSync(
+    "powershell.exe",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-File",
+      REPLACE_PS1,
+      "-AgentPid",
+      "999999",
+      "-AgentCreated",
+      "",
+      "-ShellPid",
+      "999998",
+      "-ConversationId",
+      "bad id"
+    ],
+    { encoding: "utf8", shell: false, windowsHide: true, timeout: 15000 }
+  );
+  assert.equal(res.status, 1);
+  assert.doesNotMatch(`${res.stdout}\n${res.stderr}`, /Cannot bind argument to parameter 'AgentCreated'/i);
 });

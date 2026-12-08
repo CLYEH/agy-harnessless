@@ -17,7 +17,25 @@ import process from "node:process";
 
 const SHELLS = new Set(["pwsh.exe", "powershell.exe"]);
 const SAFE_THREAD_ID = /^[A-Za-z0-9][A-Za-z0-9-]{7,79}$/;
+const SAFE_CONVERSATION_ID = /^[A-Za-z0-9._-]+$/;
+const ORIGINATOR_HEADER_BYTES = 64 * 1024;
 const base = (name) => path.basename(String(name ?? "")).toLowerCase();
+
+function readFirstLine(filePath) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const buf = Buffer.allocUnsafe(ORIGINATOR_HEADER_BYTES);
+    const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+    return buf.subarray(0, bytesRead).toString("utf8").split(/\r?\n/, 1)[0];
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+}
 
 function refuse(reason) {
   return { ok: false, reason };
@@ -50,7 +68,7 @@ export function codexThreadOriginator(codexHome, threadId) {
       if (entry.isDirectory()) stack.push(full);
       else if (entry.name.endsWith(suffix)) {
         try {
-          const first = fs.readFileSync(full, "utf8").split(/\r?\n/, 1)[0];
+          const first = readFirstLine(full);
           return JSON.parse(first)?.payload?.originator ?? null;
         } catch {
           return null;
@@ -122,11 +140,25 @@ export function resolveReplaceTarget({ env = process.env, platform = process.pla
 // Starts replace-host.ps1 through WMI, so it is not a descendant of the agent and survives the
 // agent's tree kill. The command line goes through an environment variable: no quoting games.
 export function startReplaceHelper(plan, { env = process.env, helperPath } = {}) {
+  const agentPid = Number(plan?.agentPid);
+  const shellPid = Number(plan?.shellPid);
+  const conversationId = String(plan?.conversationId ?? "").trim();
+  if (
+    !Number.isSafeInteger(agentPid) ||
+    agentPid <= 0 ||
+    !Number.isSafeInteger(shellPid) ||
+    shellPid <= 0 ||
+    !SAFE_CONVERSATION_ID.test(conversationId) ||
+    typeof helperPath !== "string" ||
+    !helperPath.trim()
+  ) {
+    return null;
+  }
   const ps = path.join(env.SystemRoot || env.SYSTEMROOT || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const created = /^[0-9]*$/.test(String(plan.agentCreated ?? "")) ? String(plan.agentCreated ?? "") : "";
   const commandLine =
     `"${ps}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${helperPath}" ` +
-    `-AgentPid ${Number(plan.agentPid)} -AgentCreated "${created}" -ShellPid ${Number(plan.shellPid)} -ConversationId ${plan.conversationId}`;
+    `-AgentPid ${agentPid} -AgentCreated "${created}" -ShellPid ${shellPid} -ConversationId ${conversationId}`;
   const script =
     "$si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }; " +
     "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $env:AGY_SWITCH_COMMAND; ProcessStartupInformation = $si }; " +
@@ -134,6 +166,7 @@ export function startReplaceHelper(plan, { env = process.env, helperPath } = {})
   const res = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
     encoding: "utf8",
     env: { ...env, AGY_SWITCH_COMMAND: commandLine },
+    shell: false,
     windowsHide: true,
     timeout: 20000
   });
@@ -145,10 +178,11 @@ export function startReplaceHelper(plan, { env = process.env, helperPath } = {})
 export function readProcessTable({ env = process.env } = {}) {
   const ps =
     "Get-CimInstance Win32_Process | ForEach-Object { [PSCustomObject]@{ pid = [int]$_.ProcessId; ppid = [int]$_.ParentProcessId; " +
-    "name = [string]$_.Name; cmd = [string]$_.CommandLine; created = [string]$_.CreationDate.ToFileTimeUtc() } } | ConvertTo-Json -Compress";
+    "name = [string]$_.Name; cmd = [string]$_.CommandLine; created = $(if ($_.CreationDate) { [string]$_.CreationDate.ToFileTimeUtc() } else { '' }) } } | ConvertTo-Json -Compress";
   const res = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], {
     encoding: "utf8",
     env,
+    shell: false,
     windowsHide: true,
     timeout: 20000,
     maxBuffer: 64 * 1024 * 1024
