@@ -13,6 +13,7 @@ import {
   normalizeOpenMode,
   resolveHostWaitTarget
 } from "../plugins/agy/scripts/lib/launcher.mjs";
+import { buildTranscriptDigest } from "../plugins/agy/scripts/lib/claude-session-transfer.mjs";
 import {
   buildCodexTranscriptDigest,
   buildGrokTranscriptDigest,
@@ -314,4 +315,144 @@ test("resolveHostWaitTarget walks past ephemeral bash/cmd subshells and backgrou
   const explicit = resolveHostWaitTarget({ waitPid: 77777, ancestors: [] });
   assert.equal(explicit.pid, 77777);
   assert.equal(explicit.source, "explicit");
+});
+
+test("includeTools defaults to off and includes compact tool inputs + results across Claude, Codex, and Grok when enabled", () => {
+  const claudeLines = [
+    JSON.stringify({
+      type: "user",
+      message: { role: "user", content: "Check src/auth.ts" }
+    }),
+    JSON.stringify({
+      type: "assistant",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: "Reading auth.ts now." },
+          { type: "tool_use", name: "Read", input: { file_path: "src/auth.ts", limit: 20 } }
+        ]
+      }
+    }),
+    JSON.stringify({
+      type: "user",
+      message: {
+        role: "user",
+        content: [
+          { type: "tool_result", is_error: true, content: "ENOENT: src/auth.ts not found" }
+        ]
+      }
+    }),
+    JSON.stringify({
+      type: "assistant",
+      message: { role: "assistant", content: "File is missing." }
+    })
+  ].join("\n");
+
+  const claudeCompact = buildTranscriptDigest(claudeLines);
+  assert.match(claudeCompact, /\[tool: Read\]/);
+  assert.doesNotMatch(claudeCompact, /file_path/);
+  assert.doesNotMatch(claudeCompact, /ENOENT: src\/auth\.ts/);
+
+  const claudeWithTools = buildTranscriptDigest(claudeLines, { includeTools: true });
+  assert.match(claudeWithTools, /\[tool: Read input=\{"file_path":"src\/auth\.ts","limit":20\}\]/);
+  assert.match(claudeWithTools, /\[tool_result \(error\): ENOENT: src\/auth\.ts not found\]/);
+
+  const codexLines = [
+    JSON.stringify({
+      type: "response_item",
+      payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Run tests" }] }
+    }),
+    JSON.stringify({
+      type: "response_item",
+      payload: { type: "function_call", name: "shell_command", arguments: '{"command":"npm test"}' }
+    }),
+    JSON.stringify({
+      type: "response_item",
+      payload: { type: "function_call_output", output: "ok 12 - all tests passed" }
+    })
+  ].join("\n");
+
+  const codexCompact = buildCodexTranscriptDigest(codexLines);
+  assert.match(codexCompact, /\[tool: shell_command\]/);
+  assert.doesNotMatch(codexCompact, /npm test/);
+  assert.doesNotMatch(codexCompact, /all tests passed/);
+
+  const codexWithTools = buildCodexTranscriptDigest(codexLines, { includeTools: true });
+  assert.match(codexWithTools, /\[tool: shell_command input=\{"command":"npm test"\}\]/);
+  assert.match(codexWithTools, /\[tool_result: ok 12 - all tests passed\]/);
+
+  const grokLines = [
+    JSON.stringify({ type: "user", content: [{ type: "text", text: "<user_query>\nInspect config\n</user_query>" }] }),
+    JSON.stringify({
+      type: "assistant",
+      content: "Reading config.",
+      tool_calls: [{ id: "tc-1", name: "read_file", arguments: '{"path":"config.json"}' }]
+    }),
+    JSON.stringify({ type: "tool_result", name: "read_file", content: '{"timeout":3000}' })
+  ].join("\n");
+
+  const grokCompact = buildGrokTranscriptDigest(grokLines);
+  assert.match(grokCompact, /\[tool: read_file\]/);
+  assert.doesNotMatch(grokCompact, /config\.json/);
+  assert.doesNotMatch(grokCompact, /3000/);
+
+  const grokWithTools = buildGrokTranscriptDigest(grokLines, { includeTools: true });
+  assert.match(grokWithTools, /\[tool: read_file input=\{"path":"config\.json"\}\]/);
+  assert.match(grokWithTools, /\[tool_result: \{"timeout":3000\}\]/);
+});
+
+test("import CLI respects --include-tools (off by default, forwards tool history when enabled)", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const pluginDataDir = makeTempDir();
+  const codexHome = makeTempDir();
+  const logFile = path.join(makeTempDir(), "fake-agy.log");
+  installFakeAgy(binDir);
+  initGitRepo(repo);
+
+  const codexSessionDir = path.join(codexHome, "sessions", "2026", "12", "08");
+  fs.mkdirSync(codexSessionDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(codexSessionDir, "rollout-tools.jsonl"),
+    [
+      JSON.stringify({ type: "session_meta", payload: { cwd: repo } }),
+      JSON.stringify({
+        type: "response_item",
+        payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Check build error" }] }
+      }),
+      JSON.stringify({
+        type: "response_item",
+        payload: { type: "function_call", name: "shell_command", arguments: '{"command":"npm run validate"}' }
+      }),
+      JSON.stringify({
+        type: "response_item",
+        payload: { type: "function_call_output", output: "Validation passed (7 JSON manifests)" }
+      })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  const env = buildEnv(binDir, {
+    AGY_PLUGIN_DATA: pluginDataDir,
+    CODEX_HOME: codexHome,
+    FAKE_AGY_LOG: logFile
+  });
+
+  // Default: includeTools is false and tool args/results are omitted
+  const defaultRes = run("node", [SCRIPT, "import", "--from", "codex", "--json"], { cwd: repo, env });
+  assert.equal(defaultRes.status, 0, `${defaultRes.stderr}\n${defaultRes.stdout}`);
+  const defaultPayload = JSON.parse(defaultRes.stdout);
+  assert.equal(defaultPayload.includeTools, false);
+  const defaultPrompt = readFakeAgyLastArgv(logFile).join(" ");
+  assert.doesNotMatch(defaultPrompt, /npm run validate/);
+  assert.doesNotMatch(defaultPrompt, /Validation passed \(7 JSON manifests\)/);
+
+  // With --include-tools: includeTools is true and tool args/results reach agy
+  const toolsRes = run("node", [SCRIPT, "import", "--from", "codex", "--include-tools", "--json"], { cwd: repo, env });
+  assert.equal(toolsRes.status, 0, `${toolsRes.stderr}\n${toolsRes.stdout}`);
+  const toolsPayload = JSON.parse(toolsRes.stdout);
+  assert.equal(toolsPayload.includeTools, true);
+  const toolsPrompt = readFakeAgyLastArgv(logFile).join(" ");
+  assert.match(toolsPrompt, /npm run validate/);
+  assert.match(toolsPrompt, /Validation passed \(7 JSON manifests\)/);
 });

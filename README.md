@@ -106,7 +106,7 @@ agy-bridge run --conversation <id> --cwd ../other-repo --write "finish the remai
 
 The entire runtime is plain Node.js stdlib (`>= 18.18`, zero npm dependencies) with no background daemon, no HTTP broker, and no credential proxy—every command spawns the unmodified local `agy` executable directly with `shell: false`.
 
-- **Claude Code:** native marketplace plugin (`.claude-plugin/marketplace.json`) with `/agy:*` slash commands, the `agy:agy-delegate` subagent, and `SessionStart`/`SessionEnd` hooks.
+- **Claude Code:** native marketplace plugin (`.claude-plugin/marketplace.json`) with auto-invocable Claude Skills (`/agy:review`, `/agy:critique`, `/agy:media`, `/agy:import`, `/agy:check`, `/agy:runs`, `/agy:show` — usable both via slash commands and natural language), `/agy:delegate` + the `agy:agy-delegate` subagent, user-only `/agy:stop`, and `SessionStart`/`SessionEnd` hooks.
 - **OpenAI Codex:** native marketplace plugin (`.agents/plugins/marketplace.json` + `.codex-plugin/plugin.json`) exposing 6 isolated skills under `plugins/agy/codex-skills/` without polluting Claude Code's skill list.
 - **Any `SKILL.md` harness (Cursor, Windsurf, OpenCode, Gemini CLI, Cline, Roo Code) or plain shell:** the same 6 skills auto-resolve the bridge in order (`../../scripts/agy-bridge.mjs` → `AGY_BRIDGE_SCRIPT` → global `agy-bridge` on `PATH`), so standalone skill installs work without a plugin system.
 
@@ -213,7 +213,7 @@ Restart your Codex session after installing so the bundled skills are loaded.
 
 #### Codex skills
 
-The Codex manifest (`plugins/agy/.codex-plugin/plugin.json`) exposes five dedicated skills from `plugins/agy/codex-skills/` that call the same Node bridge runtime (`plugins/agy/scripts/agy-bridge.mjs`):
+The Codex manifest (`plugins/agy/.codex-plugin/plugin.json`) exposes six dedicated skills from `plugins/agy/codex-skills/` that call the same Node bridge runtime (`plugins/agy/scripts/agy-bridge.mjs`):
 
 | Skill | Purpose |
 | --- | --- |
@@ -222,10 +222,11 @@ The Codex manifest (`plugins/agy/.codex-plugin/plugin.json`) exposes five dedica
 | `$agy-critique` | Adversarial design & risk critique with schema-validated structured findings |
 | `$agy-delegate` | Delegate debugging, implementation (`--write`), cross-workspace conversation search/resume (`--conversation <id>`), structured extraction (`--json-schema`), Google Grounded search, Google Workspace, or custom/remote agents |
 | `$agy-media` | Native Gemini multimodal tasks: audio transcription, video understanding, scanned PDF OCR, screenshot inspection, and image generation (`generate_image`) |
+| `$agy-import` | Transfer the current session or context into a new read-only `agy` conversation (with optional `--include-tools` and `--open new-window\|after-exit\|current`) |
 
 ### Other Agent Skills Harnesses (No Plugin Support)
 
-Any harness that supports `SKILL.md` (or plain shell tool execution) can use the exact same 5 universal skills in `plugins/agy/codex-skills/` and the full bridge runtime without a plugin system.
+Any harness that supports `SKILL.md` (or plain shell tool execution) can use the exact same 6 universal skills in `plugins/agy/codex-skills/` and the full bridge runtime without a plugin system.
 
 #### Step 1 — Make `agy-bridge` reachable
 
@@ -252,7 +253,7 @@ Choose one of two setups:
 | **Cline** | `.cline/skills/` | `~/.cline/skills/` |
 | **Roo Code** | `.roo/skills/` | `~/.roo/skills/` |
 
-Copy all five skill folders from a clone of this repo into the target directory above:
+Copy all six skill folders from a clone of this repo into the target directory above:
 
 ```bash
 # macOS / Linux (example: user-wide ~/.agents/skills; swap target dir for Cursor/Windsurf/etc.)
@@ -296,7 +297,9 @@ agy-bridge run --write "fix the failing test"
 
 Ready means: Node is available and `node` is on PATH (hooks launch it by name), `agy` is available (`agy --version`), and soft auth via `agy models` succeeds.
 
-## Commands
+## Commands & Skills
+
+In Claude Code, `check`, `review`, `critique`, `media`, `import`, `runs`, and `show` are packaged as auto-invocable **Skills** (`plugins/agy/skills/<name>/SKILL.md`), so you can trigger them either explicitly via `/agy:<name>` or naturally in conversation (for example, "have agy review my changes" or "transcribe this audio file with agy"). `/agy:delegate` forwards to the `agy:agy-delegate` subagent, and `/agy:stop` stays a user-only command (`disable-model-invocation: true`) so active runs are never cancelled unexpectedly.
 
 ### `/agy:check`
 
@@ -390,6 +393,16 @@ Write policy layering:
 
 Verified on Windows with the default Gemini model: reading a PNG image, OCR of an image-only PDF, transcribing a WAV file, per-second description of a 3-second MP4, and image generation via `generate_image`. Audio and video understanding require the default Gemini model — leave `--model` unset for these tasks; other models either cannot read audio at all or fall back to writing a script instead of answering directly. Large files and longer videos were not tested.
 
+### `/agy:media`
+
+Dedicated Claude Code multimodal skill (matching `$agy-media` in Codex) for audio transcription, video understanding, scanned PDF OCR, screenshot inspection, and image generation (`generate_image`). Leaves `--model` unset so `agy` uses its default Gemini multimodal model, runs read-only by default, and adds `--write` for image generation:
+
+```text
+/agy:media --add-dir ./recordings "Transcribe ./recordings/call.wav with timestamps"
+/agy:media --add-dir ./docs --json-schema ./invoice.schema.json "Extract line items from ./docs/scan.pdf"
+/agy:media --write "Use generate_image to create a flat checkmark icon at ./assets/check.png"
+```
+
 ### `/agy:import`
 
 Transfer the current conversation or context from Claude Code, Codex, Grok Build, Cursor, a workspace file, or inline/stdin text into a new read-only Antigravity conversation — and optionally auto-open `agy`:
@@ -397,16 +410,18 @@ Transfer the current conversation or context from Claude Code, Codex, Grok Build
 ```bash
 # Inside Claude Code
 /agy:import
-/agy:import --open new-window
+/agy:import --include-tools --open new-window
 /agy:import --open after-exit
 
 # From Codex, Grok Build, Cursor, or plain shell
 agy-bridge import --from codex --open new-window
+agy-bridge import --from codex --include-tools --open new-window
 agy-bridge import --from grok --open after-exit
 agy-bridge import --from cursor --context "Debugging checkout retry lock ordering in src/retry.ts" --open new-window
 agy-bridge import --from file --source ./handoff.md --open current
 ```
 
+- **Compact by default, `--include-tools` opt-in:** by default, the transferred digest keeps user/assistant text plus compact `[tool: <name>]` markers to stay lean and avoid dumping large tool payloads. Pass `--include-tools` when you also want compact tool call arguments and bounded tool outputs (`[tool: <name> input=...]`, `[tool_result: ...]`) included in the handoff.
 - **No `ENAMETOOLONG` on large transcripts:** prompts over 8 KB are streamed automatically via `agy --input-format stream-json --output-format stream-json` on stdin, avoiding Windows' 32 KB `CreateProcessW` limit.
 - **`--open` modes:**
   - `none` (default): prints the conversation ID and `agy --conversation <id>`.

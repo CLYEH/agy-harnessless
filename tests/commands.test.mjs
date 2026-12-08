@@ -11,36 +11,54 @@ function read(relativePath) {
   return fs.readFileSync(path.join(PLUGIN_ROOT, relativePath), "utf8");
 }
 
-test("command set is complete and does not expose continue", () => {
+test("command and Claude skill surfaces are complete and do not expose continue", () => {
   const commandFiles = fs.readdirSync(path.join(PLUGIN_ROOT, "commands")).sort();
-  assert.deepEqual(commandFiles, [
-    "check.md",
-    "critique.md",
-    "delegate.md",
-    "import.md",
-    "review.md",
-    "runs.md",
-    "show.md",
-    "stop.md"
+  assert.deepEqual(commandFiles, ["delegate.md", "stop.md"]);
+
+  const skillDirs = fs.readdirSync(path.join(PLUGIN_ROOT, "skills")).sort();
+  assert.deepEqual(skillDirs, [
+    "agy-delegate-runtime",
+    "agy-run-output",
+    "check",
+    "critique",
+    "import",
+    "media",
+    "review",
+    "runs",
+    "show"
   ]);
+
+  // Every migrated/auto-invocable skill must stay model-invocable (no disable-model-invocation: true)
+  // so Claude Code can trigger it from natural language while still exposing /agy:<name>.
+  for (const skillName of ["check", "critique", "import", "media", "review", "runs", "show"]) {
+    const source = read(`skills/${skillName}/SKILL.md`);
+    assert.match(source, new RegExp(`^name:\\s*${skillName}\\s*$`, "m"));
+    assert.match(source, /^description:\s*\S+/m);
+    assert.doesNotMatch(source, /^disable-model-invocation:\s*true\b/m);
+  }
+
+  // Destructive /agy:stop remains a user-only command so the model cannot cancel runs unprompted.
+  const stopCmd = read("commands/stop.md");
+  assert.match(stopCmd, /^disable-model-invocation:\s*true\b/m);
 });
 
 test("plugin surfaces use /agy names and the agy binary, with no upstream names left", () => {
-  // Why: the command text is the only contract Claude Code reads. A stale name here routes the
-  // model to a command that does not exist, and the run silently never happens.
+  // Why: the command and skill text is the only contract Claude Code reads. A stale name here
+  // routes the model to a command that does not exist, and the run silently never happens.
   const files = [
-    "commands/check.md",
-    "commands/review.md",
-    "commands/critique.md",
     "commands/delegate.md",
-    "commands/runs.md",
-    "commands/show.md",
     "commands/stop.md",
-    "commands/import.md",
     "agents/agy-delegate.md",
     "hooks/hooks.json",
     "skills/agy-delegate-runtime/SKILL.md",
     "skills/agy-run-output/SKILL.md",
+    "skills/check/SKILL.md",
+    "skills/review/SKILL.md",
+    "skills/critique/SKILL.md",
+    "skills/import/SKILL.md",
+    "skills/media/SKILL.md",
+    "skills/runs/SKILL.md",
+    "skills/show/SKILL.md",
     "scripts/agy-bridge.mjs"
   ];
 
@@ -56,7 +74,7 @@ test("plugin surfaces use /agy names and the agy binary, with no upstream names 
   assert.match(bridge, /AGY_BINARY|resolveAgyBinary|getAgyAvailability/);
   assert.doesNotMatch(bridge, /enable-review-gate|stopReviewGate|stop-review-gate/);
 
-  const review = read("commands/review.md");
+  const review = read("skills/review/SKILL.md");
   assert.match(review, /\/agy:review/);
   assert.match(review, /agy-bridge\.mjs" review/);
   assert.match(review, /AskUserQuestion/);
@@ -76,7 +94,7 @@ test("plugin surfaces use /agy names and the agy binary, with no upstream names 
   // says something weaker than plan mode, a "review" could start editing the repository.
   assert.match(review, /--mode plan/);
 
-  const critique = read("commands/critique.md");
+  const critique = read("skills/critique/SKILL.md");
   assert.match(critique, /\/agy:critique/);
   assert.match(critique, /critique --background/);
   assert.match(critique, /uses the same review target selection as `\/agy:review`/i);
@@ -108,11 +126,17 @@ test("plugin surfaces use /agy names and the agy binary, with no upstream names 
   assert.doesNotMatch(hooks, /"Stop"/);
   assert.match(hooks, /session-lifecycle-hook\.mjs/);
 
-  const importCmd = read("commands/import.md");
+  const importCmd = read("skills/import/SKILL.md");
   assert.match(importCmd, /agy --conversation <id>/);
   assert.match(importCmd, /agy-bridge\.mjs" import/);
+  assert.match(importCmd, /--include-tools/);
 
-  const check = read("commands/check.md");
+  const mediaSkill = read("skills/media/SKILL.md");
+  assert.match(mediaSkill, /agy-bridge\.mjs" run/);
+  assert.match(mediaSkill, /generate_image/);
+  assert.match(mediaSkill, /--add-dir/);
+
+  const check = read("skills/check/SKILL.md");
   assert.match(check, /agy-bridge\.mjs" check --json/);
   assert.doesNotMatch(check, /enable-review-gate|disable-review-gate/);
   // Why: /agy:check is where an unauthenticated user lands. It must name the real probe.
@@ -123,10 +147,12 @@ test("plugin surfaces use /agy names and the agy binary, with no upstream names 
   assert.match(readme, /### `\/agy:review`/);
   assert.match(readme, /### `\/agy:critique`/);
   assert.match(readme, /### `\/agy:delegate`/);
+  assert.match(readme, /### `\/agy:media`/);
   assert.match(readme, /### `\/agy:import`/);
   assert.match(readme, /### `\/agy:runs`/);
   assert.match(readme, /### `\/agy:show`/);
   assert.match(readme, /### `\/agy:stop`/);
+  assert.match(readme, /--include-tools/);
   assert.match(readme, /plugin install agy@antigravity-cli/);
   assert.match(readme, /codex plugin marketplace add CLYEH\/agy-harnessless/);
   assert.match(readme, /codex plugin add agy@antigravity-cli/);

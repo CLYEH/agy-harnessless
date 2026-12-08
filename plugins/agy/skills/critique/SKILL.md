@@ -1,7 +1,7 @@
 ---
-description: Run an Antigravity critique that challenges the implementation approach and design choices
+name: critique
+description: Run an adversarial Antigravity CLI (agy) critique that challenges implementation approach, design choices, tradeoffs, and failure modes with schema-validated findings. Use when the user asks Antigravity (agy) to critique architecture, stress-test tradeoffs, or challenge a design, or invokes /agy:critique.
 argument-hint: '[--wait|--background] [--base <ref>] [--scope auto|working-tree|branch] [--model <model>] [--effort <low|medium|high|xhigh|max>] [--add-dir <dir>...] [focus ...]'
-disable-model-invocation: true
 allowed-tools: Read, Glob, Grep, Bash(node:*), Bash(git:*), AskUserQuestion
 ---
 
@@ -9,18 +9,18 @@ Run an Antigravity critique through the plugin bridge.
 Position it as a challenge pass that questions the chosen implementation, design choices, tradeoffs, and assumptions.
 It is not just a stricter pass over implementation defects.
 
-Raw slash-command arguments:
+Raw arguments (if invoked via `/agy:critique`):
 `$ARGUMENTS`
 
 Core constraint:
-- This command is review-only.
+- This skill is review-only.
 - Do not fix issues, apply patches, or suggest that you are about to make changes.
 - Your only job is to run the critique and return Antigravity's output verbatim to the user.
 - Keep the framing focused on whether the current approach is the right one, what assumptions it depends on, and where the design could fail under real-world conditions.
 
 Execution mode rules:
-- If the raw arguments include `--wait`, do not ask. Run in the foreground.
-- If the raw arguments include `--background`, do not ask. Run in a Claude background task.
+- If the arguments include `--wait`, do not ask. Run in the foreground.
+- If the arguments include `--background`, do not ask. Run in a Claude background task.
 - Otherwise, estimate the review size before asking:
   - For working-tree review, start with `git status --short --untracked-files=all`.
   - For working-tree review, also inspect both `git diff --shortstat --cached` and `git diff --shortstat`.
@@ -35,7 +35,7 @@ Execution mode rules:
   - `Run in background`
 
 Argument handling:
-- Preserve the user's arguments exactly.
+- Preserve the user's arguments exactly (or construct matching flags and focus text when invoked from natural language).
 - Do not strip `--wait` or `--background` yourself.
 - Do not weaken the critique framing or rewrite the user's focus text.
 - `--model`, `--effort`, and repeatable `--add-dir <dir>` are runtime-selection flags. Preserve them for the bridge call; do not treat them as focus text.
