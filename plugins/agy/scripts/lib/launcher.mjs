@@ -511,14 +511,6 @@ export function launchConversation({
   }
 
   if (normalizedMode === "after-exit") {
-    const hostTarget = resolveHostWaitTarget({
-      waitPid,
-      platform,
-      env,
-      ancestors
-    });
-    const targetPid = hostTarget.pid;
-    const hostLabel = hostTarget.name ? `${hostTarget.name} (PID ${targetPid})` : `PID ${targetPid}`;
     const spec = buildNewWindowLaunchSpec({
       cwd: resolvedCwd,
       conversationId: safeId,
@@ -535,8 +527,10 @@ export function launchConversation({
       };
     }
 
+    const explicitWaitPid = Number.isInteger(Number(waitPid)) && Number(waitPid) > 0;
     // Inside Codex, unless the caller named a PID, follow the session itself: its thread lock.
-    const codexLock = hostTarget.source === "explicit" ? null : resolveCodexThreadLock(env);
+    // Check the lock before walking ancestors so sandboxed Codex calls do not need to spawn PowerShell.
+    const codexLock = explicitWaitPid ? null : resolveCodexThreadLock(env);
     if (codexLock?.exists) {
       const watcherPid = dryRun ? null : spawnAfterExitWatcher({ waitFile: codexLock.file, spec, cwd: resolvedCwd, env });
       return {
@@ -554,8 +548,19 @@ export function launchConversation({
           "when this Codex session ends (Codex releases it about a minute after you quit)."
       };
     }
+
+    const hostTarget = resolveHostWaitTarget({
+      waitPid,
+      platform,
+      env,
+      ancestors
+    });
+    const targetPid = hostTarget.pid;
+    const hostLabel = hostTarget.name ? `${hostTarget.name} (PID ${targetPid})` : `PID ${targetPid}`;
     const trustworthyHost =
-      hostTarget.source === "explicit" || (hostTarget.source === "ancestor-agent" && hostTarget.cmdKnown === true);
+      hostTarget.source === "explicit" ||
+      hostTarget.source === "ancestor-agent-node" ||
+      (hostTarget.source === "ancestor-agent" && hostTarget.cmdKnown === true);
     if (codexLock && !trustworthyHost) {
       // Without the lock, the ancestor walk can only reach the app-server daemon (never exits) or a
       // short-lived tool shell (exits at once): refuse rather than open at the wrong time.

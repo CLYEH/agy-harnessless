@@ -68,6 +68,20 @@ test("after-exit under Codex fails loudly when neither the thread lock nor a tru
   assert.match(result.message, /agy --conversation 6aae8812/);
 });
 
+test("after-exit under npm Codex without a thread lock still trusts an ancestor-agent-node host", () => {
+  const { home } = codexHome({ withLock: false });
+  const result = afterExit({
+    env: { CODEX_HOME: home, CODEX_THREAD_ID: THREAD },
+    ancestors: [
+      { pid: 5101, ppid: 5100, name: "pwsh.exe", cmd: "pwsh.exe -Command node agy-bridge.mjs import --open after-exit" },
+      { pid: 5100, ppid: 900, name: "node.exe", cmd: '"C:\\Program Files\\nodejs\\node.exe" C:\\npm\\@openai\\codex\\bin\\codex.js' }
+    ]
+  });
+  assert.equal(result.launched, true);
+  assert.equal(result.waitPid, 5100);
+  assert.equal(result.waitSource, "ancestor-agent-node");
+});
+
 test("after-exit outside Codex keeps waiting on the interactive host PID (Claude Code path unchanged)", () => {
   const result = afterExit({
     env: {},
@@ -93,18 +107,24 @@ test("the after-exit watcher launches only once the watched file is gone", async
     env: process.env
   });
   assert.ok(watcherPid, "watcher should start");
-  const until = async (cond, ms) => {
-    const end = Date.now() + ms;
-    while (Date.now() < end) {
-      if (cond()) return true;
-      await new Promise((r) => setTimeout(r, 100));
-    }
-    return cond();
-  };
-  // While the session holds its lock, nothing may launch.
-  assert.equal(await until(() => fs.existsSync(marker), 2500), false, "launched while the session was still open");
-  fs.rmSync(lock);
-  assert.equal(await until(() => fs.existsSync(marker), 10000), true, "did not launch after the lock was removed");
+  try {
+    const until = async (cond, ms) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        if (cond()) return true;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      return cond();
+    };
+    // While the session holds its lock, nothing may launch.
+    assert.equal(await until(() => fs.existsSync(marker), 2500), false, "launched while the session was still open");
+    fs.rmSync(lock);
+    assert.equal(await until(() => fs.existsSync(marker), 10000), true, "did not launch after the lock was removed");
+  } finally {
+    try {
+      process.kill(watcherPid);
+    } catch {}
+  }
 });
 
 // Codex runs tool commands with colour disabled; an interactive agy window must not inherit that.
@@ -129,16 +149,22 @@ test("the after-exit watcher launches agy without Codex's colour-off variables",
   const marker = path.join(dir, "env.json");
   fs.writeFileSync(lock, "");
   const probe = `const e=process.env;require("fs").writeFileSync(${JSON.stringify(marker)},JSON.stringify({NO_COLOR:e.NO_COLOR??null,TERM:e.TERM??null,CODEX_CI:e.CODEX_CI??null}))`;
-  spawnAfterExitWatcher({
+  const watcherPid = spawnAfterExitWatcher({
     waitFile: lock,
     spec: { command: process.execPath, args: ["-e", probe] },
     cwd: dir,
     env: { ...process.env, NO_COLOR: "1", TERM: "dumb", COLORTERM: "", CODEX_CI: "1" }
   });
-  fs.rmSync(lock);
-  const end = Date.now() + 10000;
-  while (!fs.existsSync(marker) && Date.now() < end) await new Promise((r) => setTimeout(r, 100));
-  assert.ok(fs.existsSync(marker), "watcher did not launch");
-  await new Promise((r) => setTimeout(r, 200));
-  assert.deepEqual(JSON.parse(fs.readFileSync(marker, "utf8")), { NO_COLOR: null, TERM: null, CODEX_CI: null });
+  try {
+    fs.rmSync(lock);
+    const end = Date.now() + 10000;
+    while (!fs.existsSync(marker) && Date.now() < end) await new Promise((r) => setTimeout(r, 100));
+    assert.ok(fs.existsSync(marker), "watcher did not launch");
+    await new Promise((r) => setTimeout(r, 200));
+    assert.deepEqual(JSON.parse(fs.readFileSync(marker, "utf8")), { NO_COLOR: null, TERM: null, CODEX_CI: null });
+  } finally {
+    try {
+      process.kill(watcherPid);
+    } catch {}
+  }
 });
