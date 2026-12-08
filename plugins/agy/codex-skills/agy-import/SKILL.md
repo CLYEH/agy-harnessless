@@ -46,7 +46,7 @@ Pick the best source mode for the current harness:
 
 - `none` (default): prints the Antigravity conversation ID and `agy --conversation <id>` without spawning any window.
 - `new-window` (aliases: `window`, `new`, `terminal`): opens a new interactive terminal window immediately running `agy --conversation <id>` in the target repo.
-- `after-exit` (aliases: `on-exit`, `wait-exit`, `handoff`): schedules a detached watcher that opens `agy --conversation <id>` in a terminal window the moment the host agent process exits.
+- `after-exit` (aliases: `on-exit`, `wait-exit`, `handoff`): schedules a detached watcher that opens `agy --conversation <id>` in a terminal window the moment the host agent process exits. In Codex it waits for the Codex session's thread lock, so agy opens about a minute after the user quits Codex.
 - `current` (aliases: `here`, `same-terminal`): launches `agy --conversation <id>` directly in the current terminal when run from an interactive TTY; when invoked from a non-TTY agent host, copies `agy --conversation <id>` to the clipboard and instructs the user.
 
 ## Output rules

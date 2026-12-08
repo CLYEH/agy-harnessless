@@ -206,10 +206,26 @@ export function buildNewWindowLaunchSpec({ cwd, conversationId, binary, platform
   return null;
 }
 
+// Codex runs tool commands with colour switched off (observed in 0.174: NO_COLOR=1, TERM=dumb,
+// COLORTERM="", CODEX_CI=1). An interactive agy window launched from such a call would inherit them
+// and render monochrome, so drop them when the environment came from Codex. Outside Codex a
+// user's own NO_COLOR is a preference and is kept.
+export function interactiveTerminalEnv(env = process.env) {
+  if (env.CODEX_CI !== "1" && !env.CODEX_THREAD_ID) {
+    return env;
+  }
+  const out = { ...env };
+  delete out.NO_COLOR;
+  delete out.CODEX_CI;
+  if (out.TERM === "dumb") delete out.TERM;
+  if (out.COLORTERM === "") delete out.COLORTERM;
+  return out;
+}
+
 function spawnDetached(command, args, cwd, env) {
   const child = spawn(command, args, {
     cwd: path.resolve(cwd),
-    env,
+    env: interactiveTerminalEnv(env),
     detached: true,
     stdio: "ignore",
     shell: false,
@@ -340,7 +356,8 @@ export function resolveHostWaitTarget({
       continue;
     }
     if (HOST_AGENT_NAME_PATTERN.test(name)) {
-      return { pid: Number(entry.pid), name, source: "ancestor-agent" };
+      // cmdKnown=false: the command line was unreadable, so a background daemon cannot be ruled out.
+      return { pid: Number(entry.pid), name, source: "ancestor-agent", cmdKnown: cmd.trim() !== "" };
     }
     if (/^(node|bun|deno)(\.exe)?$/i.test(name) && HOST_AGENT_CMD_PATTERN.test(cmd)) {
       return { pid: Number(entry.pid), name, source: "ancestor-agent-node" };
@@ -369,19 +386,33 @@ export function resolveHostWaitTarget({
   return { pid: fallbackPid, name: chain[0]?.name ? path.basename(String(chain[0].name)) : null, source: "ppid-fallback" };
 }
 
-function spawnAfterExitWatcher({ waitPid, spec, cwd, env }) {
+// Waits in a detached process until the host is gone, then launches `spec`. The host is either a
+// PID (`waitPid`) or, for hosts whose process cannot be identified, a file that exists exactly as
+// long as the host session (`waitFile`, e.g. a Codex thread lock); a file must be absent on two
+// consecutive checks so a momentary re-creation does not trigger a launch.
+export function spawnAfterExitWatcher({ waitPid = 0, waitFile = "", spec, cwd, env }) {
   const watcherCode = `
 const { spawn } = require("node:child_process");
+const fs = require("node:fs");
 const waitPid = Number(process.argv[1]);
 const spec = JSON.parse(process.argv[2]);
 const targetCwd = process.argv[3];
+const waitFile = process.argv[4] || "";
 const deadline = Date.now() + 6 * 60 * 60 * 1000;
+let goneChecks = 0;
 function isAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return true; } catch (e) { return e && e.code === "EPERM"; }
 }
+function hostAlive() {
+  if (waitFile) {
+    goneChecks = fs.existsSync(waitFile) ? 0 : goneChecks + 1;
+    return goneChecks < 2;
+  }
+  return isAlive(waitPid);
+}
 function tick() {
-  if (!isAlive(waitPid)) {
+  if (!hostAlive()) {
     const child = spawn(spec.command, spec.args, { cwd: targetCwd, detached: true, stdio: "ignore", shell: false, windowsHide: false });
     child.unref();
     process.exit(0);
@@ -394,9 +425,10 @@ function tick() {
 tick();
 `.trim();
 
-  const child = spawn(process.execPath, ["-e", watcherCode, String(waitPid), JSON.stringify(spec), path.resolve(cwd)], {
+  const watcherArgs = ["-e", watcherCode, String(waitPid), JSON.stringify(spec), path.resolve(cwd), waitFile ? path.resolve(waitFile) : ""];
+  const child = spawn(process.execPath, watcherArgs, {
     cwd: path.resolve(cwd),
-    env,
+    env: interactiveTerminalEnv(env), // the launched agy window inherits the watcher's environment
     detached: true,
     stdio: "ignore",
     shell: false,
@@ -404,6 +436,21 @@ tick();
   });
   child.unref();
   return child.pid ?? null;
+}
+
+const SAFE_THREAD_ID = /^[A-Za-z0-9][A-Za-z0-9-]{7,79}$/;
+
+// Codex 0.174+ runs tool commands from a resident app-server, so the TUI the user will quit is not
+// an ancestor of this process. Codex keeps `<CODEX_HOME>/thread-writer-locks/<thread>.lock` while a
+// client has the thread open and removes it about a minute after that client exits.
+function resolveCodexThreadLock(env) {
+  const thread = String(env.CODEX_THREAD_ID ?? "").trim();
+  if (!SAFE_THREAD_ID.test(thread)) {
+    return null;
+  }
+  const codexHome = String(env.CODEX_HOME ?? "").trim() || path.join(os.homedir(), ".codex");
+  const file = path.join(codexHome, "thread-writer-locks", `${thread}.lock`);
+  return { thread, file, exists: fs.existsSync(file) };
 }
 
 export function launchConversation({
@@ -415,7 +462,8 @@ export function launchConversation({
   env = process.env,
   platform = process.platform,
   isTTY = Boolean(process.stdin.isTTY && process.stdout.isTTY),
-  dryRun = false
+  dryRun = false,
+  ancestors // tests only: a fixed process-ancestor chain instead of reading the real one
 }) {
   const normalizedMode = normalizeOpenMode(mode);
   if (normalizedMode === "none" || !conversationId) {
@@ -463,13 +511,6 @@ export function launchConversation({
   }
 
   if (normalizedMode === "after-exit") {
-    const hostTarget = resolveHostWaitTarget({
-      waitPid,
-      platform,
-      env
-    });
-    const targetPid = hostTarget.pid;
-    const hostLabel = hostTarget.name ? `${hostTarget.name} (PID ${targetPid})` : `PID ${targetPid}`;
     const spec = buildNewWindowLaunchSpec({
       cwd: resolvedCwd,
       conversationId: safeId,
@@ -483,6 +524,53 @@ export function launchConversation({
         launched: false,
         status: "unsupported",
         message: `No supported terminal emulator was found on PATH. Run manually after exiting: ${resumeCommand}`
+      };
+    }
+
+    const explicitWaitPid = Number.isInteger(Number(waitPid)) && Number(waitPid) > 0;
+    // Inside Codex, unless the caller named a PID, follow the session itself: its thread lock.
+    // Check the lock before walking ancestors so sandboxed Codex calls do not need to spawn PowerShell.
+    const codexLock = explicitWaitPid ? null : resolveCodexThreadLock(env);
+    if (codexLock?.exists) {
+      const watcherPid = dryRun ? null : spawnAfterExitWatcher({ waitFile: codexLock.file, spec, cwd: resolvedCwd, env });
+      return {
+        mode: "after-exit",
+        launched: true,
+        status: dryRun ? "dry-run" : "scheduled",
+        launcher: spec.launcher,
+        waitFile: codexLock.file,
+        waitSource: "codex-thread-lock",
+        watcherPid,
+        command: spec.command,
+        args: spec.args,
+        message:
+          `Scheduled \`${resumeCommand}\` to open automatically in a new terminal window (${spec.launcher}) ` +
+          "when this Codex session ends (Codex releases it about a minute after you quit)."
+      };
+    }
+
+    const hostTarget = resolveHostWaitTarget({
+      waitPid,
+      platform,
+      env,
+      ancestors
+    });
+    const targetPid = hostTarget.pid;
+    const hostLabel = hostTarget.name ? `${hostTarget.name} (PID ${targetPid})` : `PID ${targetPid}`;
+    const trustworthyHost =
+      hostTarget.source === "explicit" ||
+      hostTarget.source === "ancestor-agent-node" ||
+      (hostTarget.source === "ancestor-agent" && hostTarget.cmdKnown === true);
+    if (codexLock && !trustworthyHost) {
+      // Without the lock, the ancestor walk can only reach the app-server daemon (never exits) or a
+      // short-lived tool shell (exits at once): refuse rather than open at the wrong time.
+      return {
+        mode: "after-exit",
+        launched: false,
+        status: "unsupported",
+        message:
+          "Could not find this Codex session to wait for, so nothing was scheduled. " +
+          `Use \`--open new-window\`, pass \`--wait-pid <codex PID>\`, or run after exiting: ${resumeCommand}`
       };
     }
     const watcherPid = dryRun ? null : spawnAfterExitWatcher({ waitPid: targetPid, spec, cwd: resolvedCwd, env });
@@ -506,7 +594,7 @@ export function launchConversation({
       if (!dryRun) {
         spawnSync(agyBin, ["--conversation", safeId], {
           cwd: resolvedCwd,
-          env,
+          env: interactiveTerminalEnv(env),
           stdio: "inherit",
           shell: false
         });
