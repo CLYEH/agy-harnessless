@@ -1,5 +1,5 @@
 ---
-description: Check whether the local Antigravity CLI is ready for the Claude Code bridge
+description: Check whether the local Antigravity CLI (agy) is ready for the bridge
 argument-hint: ''
 allowed-tools: Bash(node:*), AskUserQuestion
 ---

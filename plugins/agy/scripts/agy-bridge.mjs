@@ -465,12 +465,12 @@ function isActiveJobStatus(status) {
   return status === "queued" || status === "running";
 }
 
-function getCurrentClaudeSessionId() {
+function getCurrentHostSessionId() {
   return process.env[SESSION_ID_ENV] ?? null;
 }
 
-function filterJobsForCurrentClaudeSession(jobs) {
-  return filterJobsForSession(jobs, { sessionId: getCurrentClaudeSessionId() });
+function filterJobsForCurrentHostSession(jobs) {
+  return filterJobsForSession(jobs, { sessionId: getCurrentHostSessionId() });
 }
 
 function findLatestResumableTaskJob(jobs) {
@@ -506,7 +506,7 @@ async function waitForSingleJobSnapshot(cwd, reference, options = {}) {
 async function resolveLatestTrackedTaskThread(cwd, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const jobs = sortJobsNewestFirst(listJobs(workspaceRoot)).filter((job) => job.id !== options.excludeJobId);
-  const visibleJobs = filterJobsForCurrentClaudeSession(jobs);
+  const visibleJobs = filterJobsForCurrentHostSession(jobs);
   const activeTask = visibleJobs.find((job) => job.jobClass === "task" && (job.status === "queued" || job.status === "running"));
   if (activeTask) {
     throw new Error(`Delegate run ${activeTask.id} is still running. Use /agy:runs before continuing it.`);
@@ -950,7 +950,7 @@ function buildTaskRequest({
 }
 
 function renderTransferResult(payload) {
-  const sourceLabel = payload.sourceLabel || "Claude Code";
+  const sourceLabel = payload.sourceLabel || "host agent";
   const lines = [
     `Transferred the ${sourceLabel} session into an Antigravity conversation.`,
     payload.threadId
@@ -1450,8 +1450,8 @@ function handleTaskResumeCandidate(argv) {
 
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
-  const sessionId = getCurrentClaudeSessionId();
-  const jobs = filterJobsForCurrentClaudeSession(sortJobsNewestFirst(listJobs(workspaceRoot)));
+  const sessionId = getCurrentHostSessionId();
+  const jobs = filterJobsForCurrentHostSession(sortJobsNewestFirst(listJobs(workspaceRoot)));
   const candidate = findLatestResumableTaskJob(jobs);
 
   const payload = {

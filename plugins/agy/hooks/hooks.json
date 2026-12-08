@@ -1,5 +1,5 @@
 {
-  "description": "Session lifecycle hooks for the Antigravity ↔ Claude Code bridge.",
+  "description": "Session lifecycle hooks for the Antigravity CLI (agy) bridge (session tracking and background run cleanup).",
   "hooks": {
     "SessionStart": [
       {

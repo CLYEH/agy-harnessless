@@ -4,13 +4,13 @@
     "name": "CLYEH"
   },
   "metadata": {
-    "description": "Antigravity ↔ Claude Code bridge plugins for review, critique, and delegation.",
+    "description": "Zero-dependency Antigravity CLI (agy) bridge plugins for hardened read-only review, adversarial critique, delegation, multimodal offload, and cross-agent session handoff.",
     "version": "0.2.1"
   },
   "plugins": [
     {
       "name": "agy",
-      "description": "Antigravity ↔ Claude Code bridge for review, critique, and delegation.",
+      "description": "Zero-dependency Antigravity CLI (agy) bridge for hardened read-only review, adversarial critique, delegation, multimodal offload, and cross-agent session handoff.",
       "version": "0.2.1",
       "author": {
         "name": "CLYEH"
