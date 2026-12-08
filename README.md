@@ -512,7 +512,7 @@ node plugins/agy/scripts/agy-bridge.mjs --version
 
 Tests use Node's built-in test runner and a fake `agy` binary on `PATH`. Runtime code uses Node stdlib only.
 
-Version: `0.1.0`.
+Version: `0.3.0`.
 
 ## License
 
