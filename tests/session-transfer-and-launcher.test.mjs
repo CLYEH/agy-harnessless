@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 
 import { buildEnv, installFakeAgy } from "./fake-agy-fixture.mjs";
-import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
+import { initGitRepo, makeTempDir, run, writeExecutable } from "./helpers.mjs";
 import { MAX_ARGV_PROMPT_CHARS, runHeadlessAgent } from "../plugins/agy/scripts/lib/agy.mjs";
 import {
   buildNewWindowLaunchSpec,
@@ -34,6 +34,11 @@ test("runHeadlessAgent streams large prompts over --input-format stream-json std
   const logFile = path.join(makeTempDir(), "fake-agy.log");
   installFakeAgy(binDir);
   initGitRepo(repo);
+  if (process.platform === "linux") {
+    // Headless Linux CI runners have no GUI terminal emulator on PATH; install a stub
+    // xterm in binDir so dry-run --open exercises the Linux launcher path deterministically.
+    writeExecutable(path.join(binDir, "xterm"), "#!/bin/sh\nexit 0\n");
+  }
 
   // Larger than Windows' 32,767-char CreateProcessW command-line limit.
   const hugePrompt = `This is a Markdown transcript/context handoff from a Codex session.\n\n${"A".repeat(45000)}`;
@@ -134,6 +139,11 @@ test("import supports --from codex, --from grok, and --from cursor --context end
   const grokHome = makeTempDir();
   installFakeAgy(binDir);
   initGitRepo(repo);
+  if (process.platform === "linux") {
+    // Headless Linux CI runners have no GUI terminal emulator on PATH; install a stub
+    // xterm in binDir so dry-run --open exercises the Linux launcher path deterministically.
+    writeExecutable(path.join(binDir, "xterm"), "#!/bin/sh\nexit 0\n");
+  }
 
   // Create Codex session matching repo cwd
   const codexSessionDir = path.join(codexHome, "sessions", "2026", "12", "07");
