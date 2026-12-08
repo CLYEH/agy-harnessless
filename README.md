@@ -427,7 +427,7 @@ agy-bridge import --from file --source ./handoff.md --open current
   - `none` (default): prints the conversation ID and `agy --conversation <id>`.
   - `new-window` (`new`, `window`, `terminal`): opens a new terminal window immediately running `agy --conversation <id>` in the target repo.
   - `after-exit` (`on-exit`, `handoff`): spawns a lightweight watcher that tracks the real host agent process (`claude`, `codex`, `grok`, etc.) and opens `agy --conversation <id>` in a terminal window the moment it exits. Under Codex 0.174+, where tool commands run from a resident app-server instead of the TUI, it waits for the Codex session's thread lock instead, so agy opens about a minute after you quit Codex.
-  - `current` (`here`, `same-terminal`): launches `agy --conversation <id>` directly in the current terminal when invoked from an interactive TTY; inside a non-TTY agent host, copies `agy --conversation <id>` to the clipboard and prints next steps.
+  - `current` (`here`, `same-terminal`): launches `agy --conversation <id>` directly in the current terminal when invoked from an interactive TTY; inside an agent session on Windows (Claude Code, or the Codex CLI), closes that session and types `agy --conversation <id>` into the PowerShell that launched it, so the same terminal continues in agy — only when the session is identified for certain (for Codex: the conversation came from the CLI and exactly one Codex CLI session is open); otherwise copies `agy --conversation <id>` to the clipboard and says why.
 
 ### `/agy:runs`
 

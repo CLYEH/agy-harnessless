@@ -269,7 +269,10 @@ test("launcher validates modes, guards conversation IDs, and builds safe cross-p
     cwd: process.cwd(),
     conversationId: "11111111-1111-4111-8111-111111111111",
     isTTY: false,
-    dryRun: true
+    dryRun: true,
+    // No agent session above this process: keep the test independent of the machine running it.
+    ancestors: [],
+    processes: []
   });
   assert.equal(nonTtyCurrent.launched, false);
   assert.match(nonTtyCurrent.message, /non-TTY/i);
