@@ -1,7 +1,7 @@
 {
   "name": "agy",
   "version": "0.2.1",
-  "description": "Antigravity ↔ Claude Code bridge for review, critique, and delegation.",
+  "description": "Zero-dependency Antigravity CLI (agy) bridge for hardened read-only review, adversarial critique, delegation, multimodal offload, and cross-agent session handoff.",
   "author": {
     "name": "CLYEH"
   }

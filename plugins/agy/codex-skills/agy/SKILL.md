@@ -1,6 +1,6 @@
 ---
 name: agy
-description: Manage and run the local Antigravity CLI (agy) bridge from Codex — check readiness/auth, inspect account quota usage, list available agy models and custom agents, search saved local Antigravity conversations across all directories, inspect or wait on background runs, view stored run outputs, stop active runs, or route to Antigravity review, critique, delegation, and multimodal workflows. Use when the user asks to check agy status/readiness, check agy quota/usage, list available agy models or agents, find or search local Antigravity sessions/conversations, list or show runs, stop a running job, or work with the Antigravity CLI bridge.
+description: Manage and run the local Antigravity CLI (agy) bridge from any SKILL.md harness (Codex, Cursor, Windsurf, Grok Build, OpenCode, etc.) — check readiness/auth, inspect account quota usage, list available agy models and custom agents, search saved local Antigravity conversations across all directories, inspect or wait on background runs, view stored run outputs, stop active runs, or route to Antigravity review, critique, delegation, multimodal, and session-import workflows. Use when the user asks to check agy status/readiness, check agy quota/usage, list available agy models or agents, find or search local Antigravity sessions/conversations, list or show runs, stop a running job, transfer/import session context into agy, or work with the Antigravity CLI bridge.
 ---
 
 # Antigravity CLI (`agy`) Bridge

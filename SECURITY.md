@@ -6,7 +6,7 @@
 
 - **No network calls, telemetry, or proxies:** The bridge does not make outbound HTTP requests, run an HTTP broker/daemon, harvest OAuth tokens, or inspect or forward credentials. All authentication and model traffic is handled solely by the user's locally installed `agy` CLI.
 - **Four-layer read-only protection:** Read-only commands (`review`, `critique`, `import`, and `run` without `--write`) pass an ephemeral `--settings '{"permissions":{"deny":["write_file(*)","edit_file(*)"]}}'` override on `agy 1.5+`, combined with `--mode plan --sandbox`, a read-only prompt preamble, and a pre/post `git status --porcelain` diff check.
-- **Strict workspace & transcript boundaries:** Claude session transfer (`import`) only reads JSONL transcripts located inside the user's resolved Claude projects directory (`CLAUDE_CONFIG_DIR/projects` or `~/.claude/projects`).
+- **Strict workspace & transcript boundaries:** Cross-agent session transfer (`import --source`) only reads files located inside trusted agent session directories (Claude Code, Codex, Grok Build, Cursor) or the active workspace.
 - **Privacy:** Local run logs, state files, and prompt inputs remain strictly on the local filesystem (inside the system temp/state directory). No data is sent to `agy-harnessless` maintainers or third-party servers.
 
 ## Supported Versions
