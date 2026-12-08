@@ -28,6 +28,7 @@ This file defines mandatory rules for AI coding agents (Claude Code, Codex, Anti
    - Keep Claude Code surfaces (`plugins/agy/commands/*`, `plugins/agy/agents/*`, `plugins/agy/skills/*`, `plugins/agy/scripts/agy-bridge.mjs`) compliant with `tests/commands.test.mjs`.
 5. **Cross-platform support:** Code must work on Windows, macOS, and Linux (watch out for PowerShell BOM, Windows Store AppExecLink reparse points like `wt.exe`, MSYS path conversion, and POSIX zombie PIDs).
 6. **No test tampering:** Never delete, skip, or weaken existing assertions to force a green build.
+7. **PR-first workflow (never direct-push `main`):** For all routine development, bug fixes, refactors, and documentation updates, create a dedicated branch, open a Pull Request, and wait for all GitHub Actions CI checks to pass before merging. Never push directly to `main` or bypass branch protection unless explicitly instructed for an emergency release.
 
 ## Mandatory Verification Before Finishing
 
