@@ -258,6 +258,13 @@ export function withStateLock(cwd, fn) {
         sleepMs(LOCK_RETRY_MS);
         continue;
       }
+      if (process.platform === "win32" && (error?.code === "EPERM" || error?.code === "EACCES")) {
+        // On Windows NTFS, opening a lock file with `wx` while another contender is
+        // unlinking/renaming it can transiently fail with EPERM/EACCES (DELETE_PENDING)
+        // instead of EEXIST. Sleep and retry as normal lock contention.
+        sleepMs(LOCK_RETRY_MS);
+        continue;
+      }
       throw error;
     }
 
